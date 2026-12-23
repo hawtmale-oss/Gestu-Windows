@@ -21,10 +21,10 @@ use gpui_kit::{
 
 use crate::icons::{IconName, icon};
 use crate::state::{AppController, UiNotification};
-use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
+use crate::theme::{GestuPalette, argb_to_hsla, hairline};
 use crate::ui::tokens::{
-    GestuDataPalette, GestuRadius, GestuSemantics, GestuSpacing, card_plate, page_header,
-    row_icon_tile,
+    EmbossedVariant, GestuDataPalette, GestuRadius, GestuSemantics, GestuSpacing, card_plate,
+    embossed_button, embossed_chip, page_header, recessed_well, row_icon_tile,
 };
 
 // ---------------------------------------------------------------------------
@@ -470,7 +470,6 @@ pub fn render_stats(
         st.expanded_groups.clone()
     };
 
-    let line = hairline(palette);
     let ctrl_reset = ctrl.clone();
     let has_stored_stats = !ctrl.settings.response_stats().is_empty();
 
@@ -512,79 +511,60 @@ pub fn render_stats(
                                     .items_center()
                                     .gap(px(6.0))
                                     .child(
-                                        div()
-                                            .id("stats-reset-confirm")
-                                            .cursor_pointer()
-                                            .px(px(11.0))
-                                            .py(px(6.0))
-                                            .rounded(px(GestuRadius::SMALL))
-                                            .bg(argb_to_hsla(palette.error))
-                                            .hover(|s| s.opacity(0.90))
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(argb_to_hsla(palette.on_error))
-                                            .on_click(move |_, _, app| {
-                                                ctrl_reset.settings.clear_response_stats();
-                                                let mut st = lock_recover(&stats_state());
-                                                st.confirm_reset = false;
-                                                st.expanded_groups.clear();
-                                                st.expanded_seeded_for = None;
-                                                let _ = ctrl_reset.ui_tx.send(
-                                                    UiNotification::StatusMessage(
-                                                        "Usage telemetry stats cleared".to_string(),
-                                                    ),
-                                                );
-                                                app.refresh_windows();
-                                            })
-                                            .child("Confirm reset?"),
+                                        embossed_button(
+                                            "stats-reset-confirm",
+                                            "Confirm reset?",
+                                            None,
+                                            EmbossedVariant::Danger,
+                                            palette,
+                                            false,
+                                        )
+                                        .h(px(30.0))
+                                        .on_click(move |_, _, app| {
+                                            ctrl_reset.settings.clear_response_stats();
+                                            let mut st = lock_recover(&stats_state());
+                                            st.confirm_reset = false;
+                                            st.expanded_groups.clear();
+                                            st.expanded_seeded_for = None;
+                                            let _ = ctrl_reset.ui_tx.send(
+                                                UiNotification::StatusMessage(
+                                                    "Usage telemetry stats cleared".to_string(),
+                                                ),
+                                            );
+                                            app.refresh_windows();
+                                        }),
                                     )
                                     .child(
-                                        div()
-                                            .id("stats-reset-cancel")
-                                            .cursor_pointer()
-                                            .px(px(9.0))
-                                            .py(px(6.0))
-                                            .rounded(px(GestuRadius::SMALL))
-                                            .bg(argb_to_hsla(palette.surface_container))
-                                            .border_1()
-                                            .border_color(line)
-                                            .text_size(px(12.0))
-                                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                                            .on_click(|_, _, app| {
-                                                lock_recover(&stats_state()).confirm_reset = false;
-                                                app.refresh_windows();
-                                            })
-                                            .child("Cancel"),
+                                        embossed_button(
+                                            "stats-reset-cancel",
+                                            "Cancel",
+                                            None,
+                                            EmbossedVariant::Neutral,
+                                            palette,
+                                            false,
+                                        )
+                                        .h(px(30.0))
+                                        .on_click(|_, _, app| {
+                                            lock_recover(&stats_state()).confirm_reset = false;
+                                            app.refresh_windows();
+                                        }),
                                     )
                                     .into_any_element()
                             } else {
-                                div()
-                                    .id("stats-reset-btn")
-                                    .cursor_pointer()
-                                    .px(px(11.0))
-                                    .py(px(6.0))
-                                    .rounded(px(GestuRadius::SMALL))
-                                    .bg(argb_to_hsla(palette.surface_container))
-                                    .border_1()
-                                    .border_color(line)
-                                    .hover(|s| s.bg(argb_alpha(palette.error, 0.12)))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(12.0))
-                                    .text_color(argb_to_hsla(palette.on_surface_variant))
-                                    .on_click(|_, _, app| {
-                                        lock_recover(&stats_state()).confirm_reset = true;
-                                        app.refresh_windows();
-                                    })
-                                    .child(icon(
-                                        IconName::RotateCcw,
-                                        px(13.0),
-                                        argb_to_hsla(palette.on_surface_variant),
-                                    ))
-                                    .child("Reset stats")
-                                    .into_any_element()
+                                embossed_button(
+                                    "stats-reset-btn",
+                                    "Reset stats",
+                                    Some(IconName::RotateCcw),
+                                    EmbossedVariant::Neutral,
+                                    palette,
+                                    false,
+                                )
+                                .h(px(30.0))
+                                .on_click(|_, _, app| {
+                                    lock_recover(&stats_state()).confirm_reset = true;
+                                    app.refresh_windows();
+                                })
+                                .into_any_element()
                             })
                         }),
                 )
@@ -606,42 +586,21 @@ pub fn render_stats(
                                 .gap(px(GestuSpacing::SM))
                                 .children(StatsInterval::ALL.iter().copied().map(|win| {
                                     let is_sel = interval == win;
-                                    div()
-                                        .id(SharedString::from(format!("stats-win-{}", win.key())))
-                                        .cursor_pointer()
-                                        .px(px(13.0))
-                                        .py(px(7.0))
-                                        .rounded(px(GestuRadius::PILL))
-                                        .bg(if is_sel {
-                                            argb_to_hsla(palette.secondary_container)
-                                        } else {
-                                            argb_to_hsla(palette.surface_container)
-                                        })
-                                        .border_1()
-                                        .border_color(if is_sel {
-                                            argb_alpha(palette.secondary, 0.55)
-                                        } else {
-                                            line
-                                        })
-                                        .hover(|s| s.opacity(0.92))
-                                        .text_size(px(12.0))
-                                        .font_weight(if is_sel {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if is_sel {
-                                            argb_to_hsla(palette.on_secondary_container)
-                                        } else {
-                                            argb_to_hsla(palette.on_background)
-                                        })
-                                        .on_click(move |_, _, app| {
-                                            let mut st = lock_recover(&stats_state());
-                                            st.interval = win;
-                                            st.confirm_reset = false;
-                                            app.refresh_windows();
-                                        })
-                                        .child(win.label())
+                                    embossed_chip(
+                                        SharedString::from(format!("stats-win-{}", win.key())),
+                                        win.label(),
+                                        None,
+                                        is_sel,
+                                        false,
+                                        palette,
+                                    )
+                                    .rounded(px(GestuRadius::PILL))
+                                    .on_click(move |_, _, app| {
+                                        let mut st = lock_recover(&stats_state());
+                                        st.interval = win;
+                                        st.confirm_reset = false;
+                                        app.refresh_windows();
+                                    })
                                 })),
                         )
                         .when(from_fallback, |el| {
@@ -717,22 +676,20 @@ fn render_empty_window(interval: StatsInterval, palette: &GestuPalette) -> impl 
         )
         .when(interval != StatsInterval::Yearly, |el| {
             el.child(
-                div()
-                    .id("stats-jump-yearly")
-                    .cursor_pointer()
-                    .mt(px(4.0))
-                    .px(px(13.0))
-                    .py(px(7.0))
-                    .rounded(px(GestuRadius::PILL))
-                    .bg(argb_to_hsla(palette.secondary_container))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(argb_to_hsla(palette.on_secondary_container))
-                    .on_click(|_, _, app| {
-                        lock_recover(&stats_state()).interval = StatsInterval::Yearly;
-                        app.refresh_windows();
-                    })
-                    .child("View Yearly (365d)"),
+                embossed_button(
+                    "stats-jump-yearly",
+                    "View Yearly (365d)",
+                    None,
+                    EmbossedVariant::Tonal,
+                    palette,
+                    false,
+                )
+                .mt(px(4.0))
+                .rounded(px(GestuRadius::PILL))
+                .on_click(|_, _, app| {
+                    lock_recover(&stats_state()).interval = StatsInterval::Yearly;
+                    app.refresh_windows();
+                }),
             )
         })
 }
@@ -953,11 +910,10 @@ fn render_stats_dashboard(
                                 ),
                         )
                         .child(
-                            div()
+                            recessed_well(palette)
                                 .w_full()
-                                .h(px(7.0))
+                                .h(px(8.0))
                                 .rounded(px(GestuRadius::PILL))
-                                .bg(argb_to_hsla(palette.surface_container_highest))
                                 .overflow_hidden()
                                 .child(
                                     div()
@@ -1121,14 +1077,11 @@ fn render_stats_dashboard(
                         }
 
                         entries_col = entries_col.child(
-                            div()
+                            recessed_well(palette)
                                 .w_full()
                                 .px(px(10.0))
                                 .py(px(8.0))
                                 .rounded(px(GestuRadius::SMALL))
-                                .bg(argb_to_hsla(palette.surface_container))
-                                .border_1()
-                                .border_color(line)
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.0))
@@ -1207,22 +1160,33 @@ fn kpi_card(
         .p(px(GestuSpacing::MD))
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(5.0))
-                .when_some(leading_icon, |el, ic| {
-                    el.child(icon(ic, px(13.0), argb_to_hsla(palette.on_surface_variant)))
-                })
+                .justify_between()
+                .gap(px(6.0))
                 .child(
                     div()
                         .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(argb_to_hsla(palette.on_surface_variant))
                         .child(title),
-                ),
+                )
+                .when_some(leading_icon, |el, ic| {
+                    el.child(
+                        recessed_well(palette)
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(GestuRadius::SNUG))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(ic, px(12.5), argb_to_hsla(palette.on_surface_variant))),
+                    )
+                }),
         )
         .child(
             div()

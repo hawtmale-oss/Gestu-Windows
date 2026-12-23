@@ -22,9 +22,12 @@ use gpui_kit::{
 
 use crate::icons::IconName;
 use crate::state::{AppController, SettingsSection, UiNotification};
-use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
+use crate::theme::{GestuPalette, argb_to_hsla, hairline};
 use crate::turn_runtime::{read_recover, write_recover};
-use crate::ui::tokens::{GestuRadius, page_header, pill_switch, pro_glow_card_plate};
+use crate::ui::tokens::{
+    EmbossedVariant, GestuRadius, apply_embossed_rest, card_plate, embossed_button,
+    hero_card_plate, page_header, pill_switch, recessed_well,
+};
 
 use super::SettingsInputs;
 use super::components::{
@@ -462,7 +465,6 @@ fn render_providers_card(
         .filter(|d| !d.is_on_device)
         .collect();
     let total_instances = instances.len();
-    let line = hairline(palette);
     let add_open = *read_recover(&inputs.provider_add_open);
     let editor = inputs.provider.0.borrow().editor.clone();
 
@@ -515,22 +517,20 @@ fn render_providers_card(
                 let c_dn = ctrl.clone();
                 let iid_dn = iid.clone();
 
-                div()
+                let row_shell = if is_active {
+                    apply_embossed_rest(
+                        div().rounded(px(GestuRadius::CHIP)),
+                        EmbossedVariant::Tonal,
+                        palette,
+                        false,
+                    )
+                } else {
+                    recessed_well(palette).rounded(px(GestuRadius::CHIP))
+                };
+                row_shell
                     .w_full()
                     .min_w_0()
                     .p(px(10.0))
-                    .rounded(px(GestuRadius::CHIP))
-                    .border_1()
-                    .border_color(if is_active {
-                        argb_alpha(palette.secondary, 0.55)
-                    } else {
-                        line
-                    })
-                    .bg(if is_active {
-                        argb_to_hsla(palette.secondary_container)
-                    } else {
-                        argb_to_hsla(palette.surface_container)
-                    })
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
@@ -802,28 +802,22 @@ fn render_free_and_pro_card(
     let c_release = ctrl.clone();
     let k_input = inputs.pro_key.clone();
 
+    let _ = line;
     let plan_tile = |billing: ProBilling,
                      title: &'static str,
                      note: &'static str,
                      cta: &'static str,
                      primary: bool| {
         let c_buy = ctrl.clone();
-        div()
+        let tile_shell = if primary {
+            hero_card_plate(palette)
+        } else {
+            card_plate(palette)
+        };
+        tile_shell
             .flex_1()
             .min_w(px(200.0))
             .p(px(14.0))
-            .rounded(px(GestuRadius::CONTROL))
-            .border_1()
-            .border_color(if primary {
-                argb_alpha(palette.primary, 0.6)
-            } else {
-                line
-            })
-            .bg(if primary {
-                argb_alpha(palette.primary, 0.08)
-            } else {
-                argb_to_hsla(palette.surface_container)
-            })
             .flex()
             .flex_col()
             .gap(px(6.0))
@@ -847,27 +841,30 @@ fn render_free_and_pro_card(
                     .text_color(argb_to_hsla(palette.on_surface_variant))
                     .child(note),
             )
-            .child(div().pt(px(4.0)).child(action_pill_icon(
-                SharedString::from(format!("pro-buy-{}", billing.plan_param())),
-                Some(IconName::Sparkles),
-                cta,
-                primary,
-                false,
-                palette,
-                move |_, cx| {
-                    c_buy.start_pro_checkout(billing);
-                    cx.refresh_windows();
-                },
-            )))
+            .child(
+                div().pt(px(4.0)).child(
+                    embossed_button(
+                        SharedString::from(format!("pro-buy-{}", billing.plan_param())),
+                        cta,
+                        Some(IconName::Sparkles),
+                        if primary {
+                            EmbossedVariant::Primary
+                        } else {
+                            EmbossedVariant::Neutral
+                        },
+                        palette,
+                        false,
+                    )
+                    .on_click(move |_, _, cx| {
+                        c_buy.start_pro_checkout(billing);
+                        cx.refresh_windows();
+                    }),
+                ),
+            )
     };
 
     let hl = inputs.is_highlighted(card_ids::SERVICES_PRO);
-    let container = if is_pro_active {
-        pro_glow_card_plate(palette)
-    } else {
-        crate::ui::tokens::card_plate(palette)
-    };
-    let card = container
+    let card = hero_card_plate(palette)
         .w_full()
         .min_w_0()
         .p(px(18.0))

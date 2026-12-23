@@ -23,7 +23,10 @@ use crate::state::{AppController, UiNotification};
 use crate::theme::{
     DARK_PALETTE, GestuPalette, LIGHT_PALETTE, argb_alpha, argb_to_hsla, palette_for,
 };
-use crate::ui::tokens::{GestuRadius, GestuSpacing};
+use crate::ui::tokens::{
+    EmbossedVariant, GestuRadius, GestuSpacing, apply_embossed_rest, style_embossed_active,
+    style_embossed_hover,
+};
 
 use super::components::{card_header, settings_card_with};
 
@@ -241,6 +244,7 @@ fn render_theme_tile(
     );
     let c_t = ctrl.clone();
 
+    let pal = *palette;
     let mut tile = div()
         .id(SharedString::from(format!("theme-tile-{}", mode.as_name())))
         .cursor_pointer()
@@ -258,19 +262,21 @@ fn render_theme_tile(
         });
 
     if is_selected {
-        tile = tile
-            .bg(argb_to_hsla(palette.secondary_container))
+        tile = apply_embossed_rest(tile, EmbossedVariant::Tonal, palette, false)
             .border_2()
-            .border_color(argb_to_hsla(palette.secondary));
+            .border_color(argb_to_hsla(palette.secondary))
+            .hover(move |s| {
+                style_embossed_hover(s, EmbossedVariant::Tonal, &pal)
+                    .border_color(argb_to_hsla(pal.primary))
+            })
+            .active(move |s| style_embossed_active(s, EmbossedVariant::Tonal, &pal));
     } else {
-        tile = tile
-            .bg(argb_to_hsla(palette.surface_container))
-            .border_1()
-            .border_color(argb_to_hsla(palette.outline_variant))
-            .hover(|s| {
-                s.bg(argb_to_hsla(palette.surface_container_high))
-                    .border_color(argb_alpha(palette.secondary, 0.45))
-            });
+        tile = apply_embossed_rest(tile, EmbossedVariant::Neutral, palette, false)
+            .hover(move |s| {
+                style_embossed_hover(s, EmbossedVariant::Neutral, &pal)
+                    .border_color(argb_alpha(pal.secondary, 0.58))
+            })
+            .active(move |s| style_embossed_active(s, EmbossedVariant::Neutral, &pal));
     }
 
     tile.child(render_theme_miniature(mode, &sample, palette))

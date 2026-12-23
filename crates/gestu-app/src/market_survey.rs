@@ -436,7 +436,7 @@ mod tests {
         let body = survey_submit_body(&answers);
         assert_eq!(body["channel"], "windows_direct");
         assert_eq!(body["issue_stripe_coupon"], true);
-        assert_eq!(body["page"], "windows-3.2.16");
+        assert_eq!(body["page"], "windows-3.2.17");
         assert_eq!(body["devices"], serde_json::json!(["Windows", "Android"]));
         assert!(body.get("devices_note").is_none());
         assert_eq!(body["ai_tools_note"], "Ollama + OpenRouter");

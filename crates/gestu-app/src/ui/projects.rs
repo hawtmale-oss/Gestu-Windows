@@ -26,7 +26,12 @@ use gpui_kit::{
 use crate::icons::{IconName, icon};
 use crate::state::AppController;
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
-use crate::ui::tokens::{GestuRadius, GestuSemantics, GestuSpacing, GestuTypeScale};
+use crate::ui::tokens::{
+    CalloutTone, EmbossedVariant, GestuRadius, GestuSemantics, GestuSpacing, GestuTypeScale,
+    callout_shell, card_plate, embossed_button, embossed_chip, embossed_icon_button,
+    hero_card_plate, recessed_well, section_icon_tile, style_embossed_active,
+    style_embossed_hover, style_embossed_surface,
+};
 
 /// Empty-state teaching sentence (the only one on this screen besides the
 /// preset summaries). Locked by test — do not paraphrase.
@@ -1163,22 +1168,14 @@ pub fn render_projects(
             .p(px(GestuSpacing::XL))
             .bg(argb_to_hsla(palette.background))
             .child(
-                div()
+                hero_card_plate(palette)
                     .max_w(px(440.0))
                     .p(px(24.0))
-                    .rounded(px(GestuRadius::CARD))
-                    .border_1()
-                    .border_color(hairline(palette))
-                    .bg(argb_to_hsla(palette.surface_container))
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap(px(12.0))
-                    .child(icon(
-                        IconName::Lock,
-                        px(28.0),
-                        argb_to_hsla(palette.primary),
-                    ))
+                    .child(section_icon_tile(IconName::Lock, 44.0, 22.0, palette))
                     .child(
                         div()
                             .text_size(px(18.0))
@@ -1188,32 +1185,31 @@ pub fn render_projects(
                     )
                     .child(
                         div()
+                            .text_center()
                             .text_size(px(13.0))
+                            .line_height(px(19.0))
                             .text_color(argb_to_hsla(palette.on_surface_variant))
                             .child(gestu_llm::pro::ProFeature::GestuBuild.locked_message()),
                     )
                     .child(
-                        div()
-                            .id("projects-pro-upgrade-btn")
-                            .cursor_pointer()
-                            .mt(px(4.0))
-                            .px(px(16.0))
-                            .py(px(8.0))
-                            .rounded(px(GestuRadius::PILL))
-                            .bg(argb_to_hsla(palette.primary))
-                            .text_color(argb_to_hsla(palette.on_primary))
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .hover(|s| s.opacity(0.90))
-                            .on_click(move |_, _, cx| {
-                                *crate::turn_runtime::write_recover(
-                                    &c_up.active_settings_section,
-                                ) = crate::state::SettingsSection::Services;
-                                *crate::turn_runtime::write_recover(&c_up.active_route) =
-                                    crate::state::AppRoute::Settings;
-                                cx.refresh_windows();
-                            })
-                            .child("Activate Licence or Upgrade"),
+                        embossed_button(
+                            "projects-pro-upgrade-btn",
+                            "Activate Licence or Upgrade",
+                            Some(IconName::Sparkles),
+                            EmbossedVariant::Primary,
+                            palette,
+                            false,
+                        )
+                        .mt(px(4.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .px(px(16.0))
+                        .on_click(move |_, _, cx| {
+                            *crate::turn_runtime::write_recover(&c_up.active_settings_section) =
+                                crate::state::SettingsSection::Services;
+                            *crate::turn_runtime::write_recover(&c_up.active_route) =
+                                crate::state::AppRoute::Settings;
+                            cx.refresh_windows();
+                        }),
                     ),
             )
             .into_any_element();
@@ -1240,19 +1236,26 @@ pub fn render_projects(
                 .px(px(GestuSpacing::XL))
                 .pt(px(GestuSpacing::MD))
                 .child(
-                    div()
+                    callout_shell(CalloutTone::Warning, palette)
                         .id("projects-needs-you")
                         .cursor_pointer()
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(sem.status_warn_container))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
                         .text_size(px(GestuTypeScale::SMALL))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(argb_to_hsla(sem.on_status_warn_container))
                         .on_click(move |_, window, app| {
                             on_close_chip(ReviewUiAction::Close, window, app)
                         })
+                        .child(icon(
+                            IconName::TriangleAlert,
+                            px(14.0),
+                            argb_to_hsla(sem.status_warn),
+                        ))
                         .child(needs_you_chip_text(needs_you)),
                 ),
         );
@@ -1332,28 +1335,19 @@ pub fn render_projects(
                     .child("Projects"),
             )
             .child(
-                div()
-                    .id("project-new-btn")
-                    .cursor_pointer()
-                    .px(px(9.0))
-                    .py(px(5.0))
-                    .rounded(px(GestuRadius::SMALL))
-                    .bg(argb_to_hsla(palette.primary))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(GestuTypeScale::SMALL))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(argb_to_hsla(palette.on_primary))
-                    .hover(|s| s.opacity(0.90))
-                    .on_click(move |_, _, app| on_new(app))
-                    .child(icon(
-                        IconName::FolderPlus,
-                        px(13.0),
-                        argb_to_hsla(palette.on_primary),
-                    ))
-                    .child("New project"),
+                embossed_button(
+                    "project-new-btn",
+                    "New project",
+                    Some(IconName::FolderPlus),
+                    EmbossedVariant::Primary,
+                    palette,
+                    false,
+                )
+                .h(px(30.0))
+                .px(px(10.0))
+                .rounded(px(GestuRadius::SMALL))
+                .text_size(px(GestuTypeScale::SMALL))
+                .on_click(move |_, _, app| on_new(app)),
             ),
     );
     if let Some(err) = &state.error {
@@ -1385,9 +1379,8 @@ pub fn render_projects(
         let count = task_count(&project.id);
         let on_select = callbacks.on_select_project.clone();
         let pid = project.id.clone();
-        let mut row = div()
+        let row_base = div()
             .id(SharedString::from(format!("project-row-{}", project.id)))
-            .cursor_pointer()
             .w_full()
             .min_w_0()
             .px(px(10.0))
@@ -1397,24 +1390,26 @@ pub fn render_projects(
             .flex_row()
             .items_center()
             .gap(px(7.0))
-            .hover(|s| s.bg(argb_alpha(palette.on_background, 0.06)))
             .on_click(move |_, _, app| on_select(pid.clone(), app));
-        if is_selected {
-            row = row
-                .bg(argb_to_hsla(palette.secondary_container))
-                .border_1()
-                .border_color(argb_alpha(palette.secondary, 0.45));
-        }
-        let mut row = row
-            .child(icon(
-                IconName::Folder,
-                px(14.0),
-                argb_to_hsla(if is_selected {
-                    palette.on_secondary_container
-                } else {
-                    palette.on_surface_variant
-                }),
-            ))
+        let mut row = style_embossed_surface(
+            row_base,
+            if is_selected {
+                EmbossedVariant::Tonal
+            } else {
+                EmbossedVariant::Ghost
+            },
+            palette,
+            false,
+        )
+        .child(icon(
+            IconName::Folder,
+            px(14.0),
+            argb_to_hsla(if is_selected {
+                palette.on_secondary_container
+            } else {
+                palette.on_surface_variant
+            }),
+        ))
             .child(
                 div()
                     .flex_1()
@@ -1510,41 +1505,24 @@ pub fn render_projects(
                         ),
                 )
                 .child(
-                    div()
-                        .id("project-new-job-toggle")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_size(px(GestuTypeScale::SMALL))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .hover(|s| s.opacity(0.90))
-                        .on_click(move |_, _, app| on_new_job_btn(app))
-                        .child(icon(
-                            IconName::Plus,
-                            px(13.0),
-                            argb_to_hsla(if form_open {
-                                palette.on_primary
-                            } else {
-                                palette.on_secondary_container
-                            }),
-                        ))
-                        .child("New job")
-                        .bg(argb_to_hsla(if form_open {
-                            palette.primary
+                    embossed_button(
+                        "project-new-job-toggle",
+                        "New job",
+                        Some(IconName::Plus),
+                        if form_open {
+                            EmbossedVariant::Primary
                         } else {
-                            palette.secondary_container
-                        }))
-                        .text_color(argb_to_hsla(if form_open {
-                            palette.on_primary
-                        } else {
-                            palette.on_secondary_container
-                        })),
+                            EmbossedVariant::Tonal
+                        },
+                        palette,
+                        false,
+                    )
+                    .flex_shrink_0()
+                    .h(px(30.0))
+                    .px(px(12.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .text_size(px(GestuTypeScale::SMALL))
+                    .on_click(move |_, _, app| on_new_job_btn(app)),
                 ),
         );
 
@@ -1569,7 +1547,7 @@ pub fn render_projects(
             // counts; only the selected segment carries emphasis.
             let on_set_filter = callbacks.on_set_filter.clone();
             let active_filter = state.filter;
-            let mut segmented = div()
+            let mut segmented = recessed_well(palette)
                 .id("project-filter-segments")
                 .flex_shrink_1()
                 .min_w_0()
@@ -1577,12 +1555,9 @@ pub fn render_projects(
                 .flex_row()
                 .flex_wrap()
                 .items_center()
-                .gap(px(2.0))
-                .p(px(2.0))
-                .rounded(px(GestuRadius::PILL))
-                .bg(argb_to_hsla(palette.surface_container))
-                .border_1()
-                .border_color(line);
+                .gap(px(3.0))
+                .p(px(3.0))
+                .rounded(px(GestuRadius::PILL));
             for f in ProjectsFilter::ALL {
                 let count = tasks.iter().filter(|t| f.includes(t.status)).count();
                 let label = if count > 0 {
@@ -1592,27 +1567,23 @@ pub fn render_projects(
                 };
                 let selected = f == active_filter;
                 let on_click_filter = on_set_filter.clone();
-                let mut seg = div()
-                    .id(SharedString::from(format!(
+                let seg = embossed_chip(
+                    SharedString::from(format!(
                         "project-filter-{}",
                         f.label().to_ascii_lowercase().replace(' ', "-")
-                    )))
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(GestuRadius::PILL))
-                    .text_size(px(GestuTypeScale::SMALL))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .on_click(move |_, _, app| on_click_filter(f, app))
-                    .child(label);
-                seg = if selected {
-                    seg.bg(argb_to_hsla(palette.primary_container))
-                        .text_color(argb_to_hsla(palette.on_primary_container))
-                } else {
-                    seg.text_color(argb_to_hsla(palette.on_surface_variant))
-                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                };
+                    )),
+                    label,
+                    None,
+                    selected,
+                    false,
+                    palette,
+                )
+                .flex_shrink_0()
+                .h(px(26.0))
+                .px(px(10.0))
+                .rounded(px(GestuRadius::PILL))
+                .text_size(px(GestuTypeScale::SMALL))
+                .on_click(move |_, _, app| on_click_filter(f, app));
                 segmented = segmented.child(seg);
             }
             let mut header_row = div()
@@ -1628,28 +1599,28 @@ pub fn render_projects(
                 let pid_clear = project.id.clone();
                 let clear_pending = state.clear_finished_pending;
                 header_row = header_row.child(div().flex_1()).child(
-                    div()
-                        .id("project-clear-finished")
-                        .when(!clear_pending, |el| el.cursor_pointer())
-                        .flex_shrink_0()
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(palette.primary_container))
-                        .text_size(px(GestuTypeScale::SMALL))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_primary_container))
-                        .hover(|s| s.opacity(0.90))
-                        .on_click(move |_, _, app| {
-                            if !clear_pending {
-                                on_clear(pid_clear.clone(), app)
-                            }
-                        })
-                        .child(if clear_pending {
+                    embossed_button(
+                        "project-clear-finished",
+                        if clear_pending {
                             CLEARING_FINISHED_LABEL
                         } else {
                             CLEAR_FINISHED_LABEL
-                        }),
+                        },
+                        None,
+                        EmbossedVariant::Tonal,
+                        palette,
+                        clear_pending,
+                    )
+                    .flex_shrink_0()
+                    .h(px(28.0))
+                    .px(px(11.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .text_size(px(GestuTypeScale::SMALL))
+                    .on_click(move |_, _, app| {
+                        if !clear_pending {
+                            on_clear(pid_clear.clone(), app)
+                        }
+                    }),
                 );
             }
             task_list = task_list.child(header_row);
@@ -1834,38 +1805,24 @@ fn browser_toolbar(
     callbacks: &ProjectsCallbacks,
 ) -> AnyElement {
     let on_toggle = callbacks.on_toggle_browser.clone();
-    let mut btn = div()
-        .id("project-browser-toggle")
-        .cursor_pointer()
-        .flex_shrink_0()
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(GestuRadius::PILL))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .text_size(px(GestuTypeScale::SMALL))
-        .font_weight(FontWeight::SEMIBOLD)
-        .hover(|s| s.opacity(0.90))
-        .on_click(move |_, window, app| on_toggle(window, app))
-        .child(icon(
-            IconName::Globe,
-            px(13.0),
-            argb_to_hsla(if state.browser_open {
-                palette.on_primary
-            } else {
-                palette.on_secondary_container
-            }),
-        ))
-        .child(BROWSER_TOGGLE_LABEL);
-    btn = if state.browser_open {
-        btn.bg(argb_to_hsla(palette.primary))
-            .text_color(argb_to_hsla(palette.on_primary))
-    } else {
-        btn.bg(argb_to_hsla(palette.secondary_container))
-            .text_color(argb_to_hsla(palette.on_secondary_container))
-    };
+    let btn = embossed_button(
+        "project-browser-toggle",
+        BROWSER_TOGGLE_LABEL,
+        Some(IconName::Globe),
+        if state.browser_open {
+            EmbossedVariant::Primary
+        } else {
+            EmbossedVariant::Tonal
+        },
+        palette,
+        false,
+    )
+    .flex_shrink_0()
+    .h(px(28.0))
+    .px(px(11.0))
+    .rounded(px(GestuRadius::PILL))
+    .text_size(px(GestuTypeScale::SMALL))
+    .on_click(move |_, window, app| on_toggle(window, app));
     div()
         .w_full()
         .flex()
@@ -1881,7 +1838,7 @@ fn browser_toolbar(
 /// per profile; persists via settings `tip.browser_first`).
 fn browser_hint(ctrl: &Arc<AppController>, palette: &GestuPalette) -> AnyElement {
     let ctrl_dismiss = ctrl.clone();
-    div()
+    callout_shell(CalloutTone::Info, palette)
         .id("project-browser-hint")
         .w_full()
         .flex_shrink_0()
@@ -1889,10 +1846,6 @@ fn browser_hint(ctrl: &Arc<AppController>, palette: &GestuPalette) -> AnyElement
         .mt(px(GestuSpacing::SM))
         .px(px(GestuSpacing::MD))
         .py(px(GestuSpacing::SM))
-        .rounded(px(GestuRadius::CONTROL))
-        .bg(argb_to_hsla(palette.surface_container))
-        .border_1()
-        .border_color(hairline(palette))
         .flex()
         .flex_row()
         .items_center()
@@ -1912,26 +1865,20 @@ fn browser_hint(ctrl: &Arc<AppController>, palette: &GestuPalette) -> AnyElement
                 .child(BROWSER_HINT_TEXT),
         )
         .child(
-            div()
-                .id("project-browser-hint-dismiss")
-                .cursor_pointer()
-                .flex_shrink_0()
-                .w(px(24.0))
-                .h(px(24.0))
-                .rounded(px(GestuRadius::SMALL))
-                .flex()
-                .items_center()
-                .justify_center()
-                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                .on_click(move |_, _, app| {
-                    ctrl_dismiss.settings.dismiss_tip(BROWSER_HINT_ID);
-                    app.refresh_windows();
-                })
-                .child(icon(
-                    IconName::X,
-                    px(12.0),
-                    argb_to_hsla(palette.on_surface_variant),
-                )),
+            embossed_icon_button(
+                "project-browser-hint-dismiss",
+                IconName::X,
+                24.0,
+                12.0,
+                EmbossedVariant::Ghost,
+                false,
+                palette,
+            )
+            .rounded(px(GestuRadius::SMALL))
+            .on_click(move |_, _, app| {
+                ctrl_dismiss.settings.dismiss_tip(BROWSER_HINT_ID);
+                app.refresh_windows();
+            }),
         )
         .into_any_element()
 }
@@ -1942,25 +1889,18 @@ fn browser_icon_btn(
     palette: &GestuPalette,
     on_click: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
 ) -> AnyElement {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .flex_shrink_0()
-        .w(px(28.0))
-        .h(px(28.0))
-        .rounded(px(GestuRadius::SMALL))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(argb_to_hsla(palette.on_surface_variant))
-        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-        .on_click(move |_, window, app| on_click(window, app))
-        .child(icon(
-            icon_name,
-            px(15.0),
-            argb_to_hsla(palette.on_surface_variant),
-        ))
-        .into_any_element()
+    embossed_icon_button(
+        id,
+        icon_name,
+        28.0,
+        14.5,
+        EmbossedVariant::Neutral,
+        false,
+        palette,
+    )
+    .rounded(px(GestuRadius::SMALL))
+    .on_click(move |_, window, app| on_click(window, app))
+    .into_any_element()
 }
 
 /// S4: GPUI browser chrome (back/forward/reload, address bar, Design
@@ -1979,90 +1919,56 @@ fn browser_view(
     let line = hairline(palette);
     let ctrl_design = ctrl.clone();
 
-    let mut design_btn = div()
-        .id("project-browser-design-toggle")
-        .cursor_pointer()
-        .flex_shrink_0()
-        .px(px(9.0))
-        .h(px(28.0))
-        .rounded(px(GestuRadius::SMALL))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .text_size(px(GestuTypeScale::SMALL))
-        .font_weight(FontWeight::SEMIBOLD)
-        .hover(|s| s.opacity(0.90))
-        .on_click(move |_, _, app| {
-            let on = !ctrl_design.browser_design_mode.load(Ordering::SeqCst);
-            ctrl_design.browser_design_mode.store(on, Ordering::SeqCst);
-            crate::browser_pane::set_design_mode(on);
-            app.refresh_windows();
-        })
-        .child(icon(
-            IconName::Compass,
-            px(14.0),
-            argb_to_hsla(if design_on {
-                palette.on_primary
-            } else {
-                palette.on_surface_variant
-            }),
-        ))
-        .child(if design_on {
+    let design_btn = embossed_button(
+        "project-browser-design-toggle",
+        if design_on {
             DESIGN_MODE_ON_LABEL
         } else {
             DESIGN_MODE_OFF_LABEL
-        });
-    design_btn = if design_on {
-        design_btn
-            .bg(argb_to_hsla(palette.primary))
-            .text_color(argb_to_hsla(palette.on_primary))
-    } else {
-        design_btn
-            .border_1()
-            .border_color(line)
-            .text_color(argb_to_hsla(palette.on_surface_variant))
-    };
+        },
+        Some(IconName::Compass),
+        if design_on {
+            EmbossedVariant::Primary
+        } else {
+            EmbossedVariant::Neutral
+        },
+        palette,
+        false,
+    )
+    .flex_shrink_0()
+    .h(px(28.0))
+    .px(px(9.0))
+    .rounded(px(GestuRadius::SMALL))
+    .text_size(px(GestuTypeScale::SMALL))
+    .on_click(move |_, _, app| {
+        let on = !ctrl_design.browser_design_mode.load(Ordering::SeqCst);
+        ctrl_design.browser_design_mode.store(on, Ordering::SeqCst);
+        crate::browser_pane::set_design_mode(on);
+        app.refresh_windows();
+    });
 
     // S4b: pop out / dock toggle, styled like the Design Mode button
     // beside it (icon + text; primary fill while popped).
     let popped = state.browser_popped;
     let on_pop_toggle = callbacks.on_pop_out_toggle.clone();
-    let mut pop_btn = div()
-        .id("project-browser-pop-toggle")
-        .cursor_pointer()
-        .flex_shrink_0()
-        .px(px(9.0))
-        .h(px(28.0))
-        .rounded(px(GestuRadius::SMALL))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .text_size(px(GestuTypeScale::SMALL))
-        .font_weight(FontWeight::SEMIBOLD)
-        .hover(|s| s.opacity(0.90))
-        .on_click(move |_, window, app| on_pop_toggle(window, app))
-        .child(icon(
-            browser_pop_toggle_icon(popped),
-            px(14.0),
-            argb_to_hsla(if popped {
-                palette.on_primary
-            } else {
-                palette.on_surface_variant
-            }),
-        ))
-        .child(browser_pop_toggle_label(popped));
-    pop_btn = if popped {
-        pop_btn
-            .bg(argb_to_hsla(palette.primary))
-            .text_color(argb_to_hsla(palette.on_primary))
-    } else {
-        pop_btn
-            .border_1()
-            .border_color(line)
-            .text_color(argb_to_hsla(palette.on_surface_variant))
-    };
+    let pop_btn = embossed_button(
+        "project-browser-pop-toggle",
+        browser_pop_toggle_label(popped),
+        Some(browser_pop_toggle_icon(popped)),
+        if popped {
+            EmbossedVariant::Primary
+        } else {
+            EmbossedVariant::Neutral
+        },
+        palette,
+        false,
+    )
+    .flex_shrink_0()
+    .h(px(28.0))
+    .px(px(9.0))
+    .rounded(px(GestuRadius::SMALL))
+    .text_size(px(GestuTypeScale::SMALL))
+    .on_click(move |_, window, app| on_pop_toggle(window, app));
 
     let bstate = crate::browser_pane::snapshot_state();
     let prof_ui = crate::turn_runtime::lock_recover(&ctrl.browser_profile_ui).clone();
@@ -2107,87 +2013,53 @@ fn browser_view(
             } else {
                 p.label.clone()
             };
-            let mut pill = div()
-                .id(SharedString::from(format!("browser-prof-{}", p.id)))
-                .cursor_pointer()
-                .px(px(8.0))
-                .h(px(24.0))
-                .rounded(px(GestuRadius::SMALL))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .text_size(px(11.5))
-                .font_weight(if is_active {
-                    FontWeight::SEMIBOLD
+            embossed_chip(
+                SharedString::from(format!("browser-prof-{}", p.id)),
+                label_text,
+                Some(if p.is_subagent {
+                    IconName::Bot
                 } else {
-                    FontWeight::NORMAL
-                })
-                .hover(|s| s.opacity(0.90))
-                .on_click(move |_, _, app| {
-                    {
-                        let mut ui = crate::turn_runtime::lock_recover(&ctrl_sw.browser_profile_ui);
-                        ui.pending_purge = None;
-                        ui.error = None;
-                    }
-                    crate::browser_pane::switch_profile(&pid);
-                    app.refresh_windows();
-                })
-                .child(icon(
-                    if p.is_subagent {
-                        IconName::Bot
-                    } else {
-                        IconName::User
-                    },
-                    px(12.0),
-                    argb_to_hsla(if is_active {
-                        palette.on_primary
-                    } else {
-                        palette.on_surface_variant
-                    }),
-                ))
-                .child(label_text);
-            pill = if is_active {
-                pill.bg(argb_to_hsla(palette.primary))
-                    .text_color(argb_to_hsla(palette.on_primary))
-            } else {
-                pill.bg(argb_to_hsla(palette.surface_container))
-                    .border_1()
-                    .border_color(line)
-                    .text_color(argb_to_hsla(palette.on_surface_variant))
-            };
-            pill
-        }))
-        .child(
-            div()
-                .id("browser-prof-new-toggle")
-                .cursor_pointer()
-                .px(px(7.0))
-                .h(px(24.0))
-                .rounded(px(GestuRadius::SMALL))
-                .border_1()
-                .border_color(line)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .text_size(px(11.5))
-                .text_color(argb_to_hsla(palette.on_surface_variant))
-                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                .on_click(move |_, _, app| {
-                    let mut ui =
-                        crate::turn_runtime::lock_recover(&ctrl_new_prof.browser_profile_ui);
-                    ui.show_new_profile = !ui.show_new_profile;
+                    IconName::User
+                }),
+                is_active,
+                is_active,
+                palette,
+            )
+            .h(px(26.0))
+            .px(px(8.0))
+            .rounded(px(GestuRadius::SMALL))
+            .text_size(px(11.5))
+            .on_click(move |_, _, app| {
+                {
+                    let mut ui = crate::turn_runtime::lock_recover(&ctrl_sw.browser_profile_ui);
                     ui.pending_purge = None;
                     ui.error = None;
-                    app.refresh_windows();
-                })
-                .child(icon(
-                    IconName::Plus,
-                    px(12.0),
-                    argb_to_hsla(palette.on_surface_variant),
-                ))
-                .child("Profile"),
+                }
+                crate::browser_pane::switch_profile(&pid);
+                app.refresh_windows();
+            })
+        }))
+        .child(
+            embossed_button(
+                "browser-prof-new-toggle",
+                "Profile",
+                Some(IconName::Plus),
+                EmbossedVariant::Neutral,
+                palette,
+                false,
+            )
+            .h(px(26.0))
+            .px(px(8.0))
+            .rounded(px(GestuRadius::SMALL))
+            .text_size(px(11.5))
+            .on_click(move |_, _, app| {
+                let mut ui =
+                    crate::turn_runtime::lock_recover(&ctrl_new_prof.browser_profile_ui);
+                ui.show_new_profile = !ui.show_new_profile;
+                ui.pending_purge = None;
+                ui.error = None;
+                app.refresh_windows();
+            }),
         )
         .when(prof_ui.show_new_profile, |el| {
             el.child(
@@ -2197,13 +2069,11 @@ fn browser_view(
                     .items_center()
                     .gap(px(4.0))
                     .child(
-                        div()
+                        recessed_well(palette)
                             .w(px(140.0))
-                            .h(px(24.0))
+                            .h(px(26.0))
                             .px(px(7.0))
                             .rounded(px(GestuRadius::SMALL))
-                            .bg(argb_to_hsla(palette.surface_container))
-                            .border_1()
                             .border_color(argb_to_hsla(palette.primary))
                             .flex()
                             .items_center()
@@ -2214,131 +2084,115 @@ fn browser_view(
                             ),
                     )
                     .child(
-                        div()
-                            .id("browser-prof-create-submit")
-                            .cursor_pointer()
-                            .px(px(8.0))
-                            .h(px(24.0))
-                            .rounded(px(GestuRadius::SMALL))
-                            .bg(argb_to_hsla(palette.primary))
-                            .text_color(argb_to_hsla(palette.on_primary))
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .on_click(move |_, window, app| {
-                                let raw = prof_input_create.read(app).value().to_string();
-                                match crate::browser_pane::create_profile(&raw, Some(raw.trim())) {
-                                    Ok(_) => {
-                                        let mut ui = crate::turn_runtime::lock_recover(
-                                            &ctrl_create_prof.browser_profile_ui,
-                                        );
-                                        ui.show_new_profile = false;
-                                        ui.error = None;
-                                        prof_input_create.update(app, |st, c| {
-                                            st.set_value(String::new(), window, c)
-                                        });
-                                    }
-                                    Err(err) => {
-                                        let mut ui = crate::turn_runtime::lock_recover(
-                                            &ctrl_create_prof.browser_profile_ui,
-                                        );
-                                        ui.error = Some(err);
-                                    }
+                        embossed_button(
+                            "browser-prof-create-submit",
+                            "Create",
+                            None,
+                            EmbossedVariant::Primary,
+                            palette,
+                            false,
+                        )
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .text_size(px(11.5))
+                        .on_click(move |_, window, app| {
+                            let raw = prof_input_create.read(app).value().to_string();
+                            match crate::browser_pane::create_profile(&raw, Some(raw.trim())) {
+                                Ok(_) => {
+                                    let mut ui = crate::turn_runtime::lock_recover(
+                                        &ctrl_create_prof.browser_profile_ui,
+                                    );
+                                    ui.show_new_profile = false;
+                                    ui.error = None;
+                                    prof_input_create.update(app, |st, c| {
+                                        st.set_value(String::new(), window, c)
+                                    });
                                 }
-                                app.refresh_windows();
-                            })
-                            .child("Create"),
+                                Err(err) => {
+                                    let mut ui = crate::turn_runtime::lock_recover(
+                                        &ctrl_create_prof.browser_profile_ui,
+                                    );
+                                    ui.error = Some(err);
+                                }
+                            }
+                            app.refresh_windows();
+                        }),
                     )
                     .child(
-                        div()
-                            .id("browser-prof-create-cancel")
-                            .cursor_pointer()
-                            .px(px(6.0))
-                            .h(px(24.0))
-                            .rounded(px(GestuRadius::SMALL))
-                            .border_1()
-                            .border_color(line)
-                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.5))
-                            .on_click(move |_, _, app| {
-                                let mut ui = crate::turn_runtime::lock_recover(
-                                    &ctrl_cancel_prof.browser_profile_ui,
-                                );
-                                ui.show_new_profile = false;
-                                ui.error = None;
-                                app.refresh_windows();
-                            })
-                            .child("Cancel"),
+                        embossed_button(
+                            "browser-prof-create-cancel",
+                            "Cancel",
+                            None,
+                            EmbossedVariant::Neutral,
+                            palette,
+                            false,
+                        )
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .text_size(px(11.5))
+                        .on_click(move |_, _, app| {
+                            let mut ui = crate::turn_runtime::lock_recover(
+                                &ctrl_cancel_prof.browser_profile_ui,
+                            );
+                            ui.show_new_profile = false;
+                            ui.error = None;
+                            app.refresh_windows();
+                        }),
                     ),
             )
         })
         .when(can_purge_active, |el| {
             el.child(
-                div()
-                    .id("browser-prof-purge-request")
-                    .cursor_pointer()
-                    .px(px(7.0))
-                    .h(px(24.0))
-                    .rounded(px(GestuRadius::SMALL))
-                    .bg(argb_to_hsla(palette.error_container))
-                    .text_color(argb_to_hsla(palette.on_error_container))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .hover(|s| s.opacity(0.90))
-                    .on_click(move |_, _, app| {
-                        let mut ui =
-                            crate::turn_runtime::lock_recover(&ctrl_purge_req.browser_profile_ui);
-                        ui.show_new_profile = false;
-                        ui.error = None;
-                        ui.pending_purge = Some(crate::state::BrowserPurgeConfirmTarget::Profile(
-                            active_prof_for_purge.clone(),
-                        ));
-                        app.refresh_windows();
-                    })
-                    .child(icon(
-                        IconName::Trash,
-                        px(12.0),
-                        argb_to_hsla(palette.on_error_container),
-                    ))
-                    .child("Purge profile"),
+                embossed_button(
+                    "browser-prof-purge-request",
+                    "Purge profile",
+                    Some(IconName::Trash),
+                    EmbossedVariant::Danger,
+                    palette,
+                    false,
+                )
+                .h(px(26.0))
+                .px(px(8.0))
+                .rounded(px(GestuRadius::SMALL))
+                .text_size(px(11.5))
+                .on_click(move |_, _, app| {
+                    let mut ui =
+                        crate::turn_runtime::lock_recover(&ctrl_purge_req.browser_profile_ui);
+                    ui.show_new_profile = false;
+                    ui.error = None;
+                    ui.pending_purge = Some(crate::state::BrowserPurgeConfirmTarget::Profile(
+                        active_prof_for_purge.clone(),
+                    ));
+                    app.refresh_windows();
+                }),
             )
         })
         .when(has_subagent_profiles, |el| {
             el.child(
-                div()
-                    .id("browser-prof-purge-subagents-request")
-                    .cursor_pointer()
-                    .px(px(7.0))
-                    .h(px(24.0))
-                    .rounded(px(GestuRadius::SMALL))
-                    .border_1()
-                    .border_color(argb_alpha(palette.error, 0.45))
-                    .text_color(argb_to_hsla(palette.error))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(11.5))
-                    .hover(|s| s.bg(argb_to_hsla(palette.error_container)))
-                    .on_click(move |_, _, app| {
-                        let mut ui = crate::turn_runtime::lock_recover(
-                            &ctrl_purge_subs_req.browser_profile_ui,
-                        );
-                        ui.show_new_profile = false;
-                        ui.error = None;
-                        ui.pending_purge =
-                            Some(crate::state::BrowserPurgeConfirmTarget::AllSubagents);
-                        app.refresh_windows();
-                    })
-                    .child(icon(IconName::Trash, px(12.0), argb_to_hsla(palette.error)))
-                    .child("Purge agent profiles"),
+                embossed_button(
+                    "browser-prof-purge-subagents-request",
+                    "Purge agent profiles",
+                    Some(IconName::Trash),
+                    EmbossedVariant::Danger,
+                    palette,
+                    false,
+                )
+                .h(px(26.0))
+                .px(px(8.0))
+                .rounded(px(GestuRadius::SMALL))
+                .text_size(px(11.5))
+                .on_click(move |_, _, app| {
+                    let mut ui = crate::turn_runtime::lock_recover(
+                        &ctrl_purge_subs_req.browser_profile_ui,
+                    );
+                    ui.show_new_profile = false;
+                    ui.error = None;
+                    ui.pending_purge =
+                        Some(crate::state::BrowserPurgeConfirmTarget::AllSubagents);
+                    app.refresh_windows();
+                }),
             )
         })
         .when_some(prof_ui.error.clone(), |el, err_msg| {
@@ -2369,14 +2223,10 @@ fn browser_view(
             .px(px(GestuSpacing::XL))
             .pb(px(4.0))
             .child(
-                div()
+                callout_shell(CalloutTone::Error, palette)
                     .w_full()
                     .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(GestuRadius::SMALL))
-                    .bg(argb_to_hsla(palette.error_container))
-                    .border_1()
-                    .border_color(argb_to_hsla(palette.error))
+                    .py(px(8.0))
                     .flex()
                     .flex_row()
                     .flex_wrap()
@@ -2395,7 +2245,7 @@ fn browser_view(
                             .child(icon(
                                 IconName::TriangleAlert,
                                 px(14.0),
-                                argb_to_hsla(palette.on_error_container),
+                                argb_to_hsla(palette.error),
                             ))
                             .child(desc),
                     )
@@ -2406,59 +2256,56 @@ fn browser_view(
                             .items_center()
                             .gap(px(6.0))
                             .child(
-                                div()
-                                    .id("browser-prof-purge-confirm")
-                                    .cursor_pointer()
-                                    .px(px(10.0))
-                                    .h(px(24.0))
-                                    .rounded(px(GestuRadius::SMALL))
-                                    .bg(argb_to_hsla(palette.error))
-                                    .text_color(argb_to_hsla(palette.on_error))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .hover(|s| s.opacity(0.90))
-                                    .on_click(move |_, _, app| {
-                                        {
-                                            let mut ui = crate::turn_runtime::lock_recover(
-                                                &ctrl_ok.browser_profile_ui,
-                                            );
-                                            ui.pending_purge = None;
-                                        }
-                                        match &target_ok {
-                                            crate::state::BrowserPurgeConfirmTarget::Profile(p) => {
-                                                crate::browser_pane::purge_profile_ui(p);
-                                            }
-                                            crate::state::BrowserPurgeConfirmTarget::AllSubagents => {
-                                                crate::browser_pane::purge_subagent_profiles_ui();
-                                            }
-                                        }
-                                        app.refresh_windows();
-                                    })
-                                    .child("Confirm Purge"),
-                            )
-                            .child(
-                                div()
-                                    .id("browser-prof-purge-cancel")
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .h(px(24.0))
-                                    .rounded(px(GestuRadius::SMALL))
-                                    .border_1()
-                                    .border_color(argb_to_hsla(palette.on_error_container))
-                                    .text_color(argb_to_hsla(palette.on_error_container))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(11.5))
-                                    .on_click(move |_, _, app| {
+                                embossed_button(
+                                    "browser-prof-purge-confirm",
+                                    "Confirm Purge",
+                                    None,
+                                    EmbossedVariant::Danger,
+                                    palette,
+                                    false,
+                                )
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .rounded(px(GestuRadius::SMALL))
+                                .text_size(px(11.5))
+                                .on_click(move |_, _, app| {
+                                    {
                                         let mut ui = crate::turn_runtime::lock_recover(
-                                            &ctrl_no.browser_profile_ui,
+                                            &ctrl_ok.browser_profile_ui,
                                         );
                                         ui.pending_purge = None;
-                                        app.refresh_windows();
-                                    })
-                                    .child("Cancel"),
+                                    }
+                                    match &target_ok {
+                                        crate::state::BrowserPurgeConfirmTarget::Profile(p) => {
+                                            crate::browser_pane::purge_profile_ui(p);
+                                        }
+                                        crate::state::BrowserPurgeConfirmTarget::AllSubagents => {
+                                            crate::browser_pane::purge_subagent_profiles_ui();
+                                        }
+                                    }
+                                    app.refresh_windows();
+                                }),
+                            )
+                            .child(
+                                embossed_button(
+                                    "browser-prof-purge-cancel",
+                                    "Cancel",
+                                    None,
+                                    EmbossedVariant::Neutral,
+                                    palette,
+                                    false,
+                                )
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .rounded(px(GestuRadius::SMALL))
+                                .text_size(px(11.5))
+                                .on_click(move |_, _, app| {
+                                    let mut ui = crate::turn_runtime::lock_recover(
+                                        &ctrl_no.browser_profile_ui,
+                                    );
+                                    ui.pending_purge = None;
+                                    app.refresh_windows();
+                                }),
                             ),
                     ),
             )
@@ -2551,27 +2398,20 @@ fn browser_view(
             pill
         }))
         .child(
-            div()
-                .id("browser-tab-new")
-                .cursor_pointer()
-                .w(px(26.0))
-                .h(px(26.0))
-                .rounded(px(GestuRadius::SMALL))
-                .border_1()
-                .border_color(line)
-                .flex()
-                .items_center()
-                .justify_center()
-                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                .on_click(|_, _, app| {
-                    crate::browser_pane::new_tab(None);
-                    app.refresh_windows();
-                })
-                .child(icon(
-                    IconName::Plus,
-                    px(13.0),
-                    argb_to_hsla(palette.on_surface_variant),
-                )),
+            embossed_icon_button(
+                "browser-tab-new",
+                IconName::Plus,
+                26.0,
+                13.0,
+                EmbossedVariant::Neutral,
+                false,
+                palette,
+            )
+            .rounded(px(GestuRadius::SMALL))
+            .on_click(|_, _, app| {
+                crate::browser_pane::new_tab(None);
+                app.refresh_windows();
+            }),
         );
 
     div()
@@ -2621,15 +2461,12 @@ fn browser_view(
                     }),
                 ))
                 .child(
-                    div()
+                    recessed_well(palette)
                         .flex_1()
                         .min_w_0()
                         .h(px(28.0))
                         .px(px(10.0))
                         .rounded(px(GestuRadius::SMALL))
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .border_1()
-                        .border_color(line)
                         .flex()
                         .items_center()
                         .child(
@@ -2705,7 +2542,7 @@ fn annotation_card(
     editable: bool,
     callbacks: &ProjectsCallbacks,
 ) -> AnyElement {
-    let mut card = div()
+    let mut card = card_plate(palette)
         .id(SharedString::from(format!(
             "project-review-note-{}",
             ann.id
@@ -2716,9 +2553,6 @@ fn annotation_card(
         .px(px(GestuSpacing::MD))
         .py(px(GestuSpacing::SM))
         .rounded(px(GestuRadius::CONTROL))
-        .bg(argb_to_hsla(palette.surface_container))
-        .border_1()
-        .border_color(hairline(palette))
         .flex()
         .flex_row()
         .items_center()
@@ -2735,28 +2569,19 @@ fn annotation_card(
         let on_review = callbacks.on_review_action.clone();
         let aid = ann.id.clone();
         card = card.child(
-            div()
-                .id(SharedString::from(format!(
-                    "project-review-resolve-{}",
-                    ann.id
-                )))
-                .cursor_pointer()
-                .flex_shrink_0()
-                .w(px(24.0))
-                .h(px(24.0))
-                .rounded(px(GestuRadius::SMALL))
-                .flex()
-                .items_center()
-                .justify_center()
-                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                .on_click(move |_, window, app| {
-                    on_review(ReviewUiAction::Resolve(aid.clone()), window, app)
-                })
-                .child(icon(
-                    IconName::X,
-                    px(12.0),
-                    argb_to_hsla(palette.on_surface_variant),
-                )),
+            embossed_icon_button(
+                SharedString::from(format!("project-review-resolve-{}", ann.id)),
+                IconName::X,
+                24.0,
+                12.0,
+                EmbossedVariant::Ghost,
+                false,
+                palette,
+            )
+            .rounded(px(GestuRadius::SMALL))
+            .on_click(move |_, window, app| {
+                on_review(ReviewUiAction::Resolve(aid.clone()), window, app)
+            }),
         );
     }
     card.into_any_element()
@@ -2825,47 +2650,46 @@ fn review_view(
             .items_center()
             .gap(px(GestuSpacing::MD))
             .child(
-                div()
-                    .id("project-review-back")
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(GestuRadius::PILL))
-                    .bg(argb_to_hsla(palette.secondary_container))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(argb_to_hsla(palette.on_secondary_container))
-                    .hover(|s| s.opacity(0.90))
-                    .on_click(move |_, window, app| on_close(ReviewUiAction::Close, window, app))
-                    .child(REVIEW_BACK_LABEL),
+                embossed_button(
+                    "project-review-back",
+                    REVIEW_BACK_LABEL,
+                    None,
+                    EmbossedVariant::Tonal,
+                    palette,
+                    false,
+                )
+                .flex_shrink_0()
+                .h(px(28.0))
+                .px(px(11.0))
+                .rounded(px(GestuRadius::PILL))
+                .text_size(px(12.0))
+                .on_click(move |_, window, app| on_close(ReviewUiAction::Close, window, app)),
             )
             .when(harness_cid.is_some(), move |el| {
                 let cid = harness_cid.clone().unwrap_or_default();
                 el.child(
-                    div()
-                        .id("project-review-harness")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .border_1()
-                        .border_color(line)
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .hover(|s| s.bg(argb_alpha(palette.on_background, 0.06)))
-                        .on_click(move |_, window, app| {
-                            on_harness(
-                                ReviewUiAction::OpenInHarness {
-                                    conversation_id: cid.clone(),
-                                },
-                                window,
-                                app,
-                            )
-                        })
-                        .child(OPEN_IN_HARNESS_LABEL),
+                    embossed_button(
+                        "project-review-harness",
+                        OPEN_IN_HARNESS_LABEL,
+                        None,
+                        EmbossedVariant::Neutral,
+                        palette,
+                        false,
+                    )
+                    .flex_shrink_0()
+                    .h(px(28.0))
+                    .px(px(11.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .text_size(px(12.0))
+                    .on_click(move |_, window, app| {
+                        on_harness(
+                            ReviewUiAction::OpenInHarness {
+                                conversation_id: cid.clone(),
+                            },
+                            window,
+                            app,
+                        )
+                    }),
                 )
             })
             .child(
@@ -3157,17 +2981,13 @@ fn review_view(
                                 let on_review = callbacks.on_review_action.clone();
                                 let tid = task.id.clone();
                                 file_body = file_body.child(
-                                    div()
+                                    recessed_well(palette)
                                         .id("project-review-composer")
                                         .w_full()
                                         .mx(px(GestuSpacing::XL))
                                         .my(px(GestuSpacing::SM))
                                         .px(px(GestuSpacing::MD))
                                         .py(px(GestuSpacing::SM))
-                                        .rounded(px(GestuRadius::CONTROL))
-                                        .bg(argb_to_hsla(palette.surface_container))
-                                        .border_1()
-                                        .border_color(line)
                                         .flex()
                                         .flex_row()
                                         .items_center()
@@ -3176,28 +2996,28 @@ fn review_view(
                                             Input::new(input_ent).appearance(false).bordered(false),
                                         ))
                                         .child(
-                                            div()
-                                                .id("project-review-add-note")
-                                                .cursor_pointer()
-                                                .flex_shrink_0()
-                                                .px(px(10.0))
-                                                .py(px(5.0))
-                                                .rounded(px(GestuRadius::PILL))
-                                                .bg(argb_to_hsla(palette.primary))
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(argb_to_hsla(palette.on_primary))
-                                                .hover(|s| s.opacity(0.90))
-                                                .on_click(move |_, window, app| {
-                                                    on_review(
-                                                        ReviewUiAction::AddNote {
-                                                            task_id: tid.clone(),
-                                                        },
-                                                        window,
-                                                        app,
-                                                    )
-                                                })
-                                                .child(REVIEW_ADD_NOTE_LABEL),
+                                            embossed_button(
+                                                "project-review-add-note",
+                                                REVIEW_ADD_NOTE_LABEL,
+                                                None,
+                                                EmbossedVariant::Primary,
+                                                palette,
+                                                false,
+                                            )
+                                            .flex_shrink_0()
+                                            .h(px(28.0))
+                                            .px(px(11.0))
+                                            .rounded(px(GestuRadius::PILL))
+                                            .text_size(px(12.0))
+                                            .on_click(move |_, window, app| {
+                                                on_review(
+                                                    ReviewUiAction::AddNote {
+                                                        task_id: tid.clone(),
+                                                    },
+                                                    window,
+                                                    app,
+                                                )
+                                            }),
                                         ),
                                 );
                             }
@@ -3248,37 +3068,28 @@ fn review_view(
         let on_undo = callbacks.on_review_action.clone();
         let tid_undo = task.id.clone();
 
-        let mut ask_btn = div()
-            .id("project-review-ask")
-            .flex_shrink_0()
-            .px(px(12.0))
-            .py(px(6.0))
-            .rounded(px(GestuRadius::PILL))
-            .text_size(px(12.5))
-            .font_weight(FontWeight::SEMIBOLD);
-        ask_btn = if has_notes {
-            ask_btn
-                .cursor_pointer()
-                .bg(argb_to_hsla(palette.surface_container))
-                .border_1()
-                .border_color(line)
-                .text_color(argb_to_hsla(palette.on_background))
-                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                .on_click(move |_, window, app| {
-                    on_ask(
-                        ReviewUiAction::Ask {
-                            task_id: tid_ask.clone(),
-                        },
-                        window,
-                        app,
-                    )
-                })
-        } else {
-            ask_btn
-                .bg(argb_to_hsla(sem.disabled_container))
-                .text_color(argb_to_hsla(sem.disabled_content))
-        };
-        let ask_btn = ask_btn.child(REVIEW_ASK_LABEL);
+        let mut ask_btn = embossed_button(
+            "project-review-ask",
+            REVIEW_ASK_LABEL,
+            None,
+            EmbossedVariant::Neutral,
+            palette,
+            !has_notes,
+        )
+        .flex_shrink_0()
+        .h(px(32.0))
+        .rounded(px(GestuRadius::PILL));
+        if has_notes {
+            ask_btn = ask_btn.on_click(move |_, window, app| {
+                on_ask(
+                    ReviewUiAction::Ask {
+                        task_id: tid_ask.clone(),
+                    },
+                    window,
+                    app,
+                )
+            });
+        }
 
         root = root.child(
             div()
@@ -3294,56 +3105,49 @@ fn review_view(
                 .items_center()
                 .gap(px(GestuSpacing::SM))
                 .child(
-                    div()
-                        .id("project-review-keep")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(14.0))
-                        .py(px(7.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(palette.primary))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_primary))
-                        .hover(|s| s.opacity(0.90))
-                        .on_click(move |_, window, app| {
-                            on_keep(
-                                ReviewUiAction::Keep {
-                                    task_id: tid_keep.clone(),
-                                },
-                                window,
-                                app,
-                            )
-                        })
-                        .child(REVIEW_KEEP_LABEL),
+                    embossed_button(
+                        "project-review-keep",
+                        REVIEW_KEEP_LABEL,
+                        Some(IconName::Check),
+                        EmbossedVariant::Primary,
+                        palette,
+                        false,
+                    )
+                    .flex_shrink_0()
+                    .h(px(32.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .on_click(move |_, window, app| {
+                        on_keep(
+                            ReviewUiAction::Keep {
+                                task_id: tid_keep.clone(),
+                            },
+                            window,
+                            app,
+                        )
+                    }),
                 )
                 .child(ask_btn)
                 .child(
-                    div()
-                        .id("project-review-undo")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.error))
-                        .hover(|s| s.bg(argb_alpha(palette.error, 0.08)))
-                        .on_click(move |_, window, app| {
-                            on_undo(
-                                ReviewUiAction::Undo {
-                                    task_id: tid_undo.clone(),
-                                },
-                                window,
-                                app,
-                            )
-                        })
-                        .child(REVIEW_UNDO_LABEL),
+                    embossed_button(
+                        "project-review-undo",
+                        REVIEW_UNDO_LABEL,
+                        Some(IconName::Undo2),
+                        EmbossedVariant::Danger,
+                        palette,
+                        false,
+                    )
+                    .flex_shrink_0()
+                    .h(px(32.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .on_click(move |_, window, app| {
+                        on_undo(
+                            ReviewUiAction::Undo {
+                                task_id: tid_undo.clone(),
+                            },
+                            window,
+                            app,
+                        )
+                    }),
                 ),
         );
     }
@@ -3367,43 +3171,34 @@ fn review_view(
             let on_push = callbacks.on_review_action.clone();
             let tid_push = task.id.clone();
             bar = bar.child(
-                div()
-                    .id("project-review-push")
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .px(px(14.0))
-                    .py(px(7.0))
-                    .rounded(px(GestuRadius::PILL))
-                    .bg(argb_to_hsla(palette.primary))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(argb_to_hsla(palette.on_primary))
-                    .hover(|s| s.opacity(0.90))
-                    .on_click(move |_, window, app| {
-                        on_push(
-                            ReviewUiAction::Push {
-                                task_id: tid_push.clone(),
-                            },
-                            window,
-                            app,
-                        )
-                    })
-                    .child(REVIEW_PUSH_LABEL),
+                embossed_button(
+                    "project-review-push",
+                    REVIEW_PUSH_LABEL,
+                    Some(IconName::Upload),
+                    EmbossedVariant::Primary,
+                    palette,
+                    false,
+                )
+                .flex_shrink_0()
+                .h(px(32.0))
+                .rounded(px(GestuRadius::PILL))
+                .on_click(move |_, window, app| {
+                    on_push(
+                        ReviewUiAction::Push {
+                            task_id: tid_push.clone(),
+                        },
+                        window,
+                        app,
+                    )
+                }),
             );
         } else {
             bar = bar.child(
-                div()
+                recessed_well(palette)
                     .flex_shrink_0()
                     .px(px(12.0))
                     .py(px(6.0))
                     .rounded(px(GestuRadius::PILL))
-                    .bg(argb_to_hsla(palette.surface_container))
-                    .border_1()
-                    .border_color(line)
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(argb_to_hsla(palette.on_surface_variant))
@@ -3411,53 +3206,48 @@ fn review_view(
             );
             if let Some(url) = &task.pr_url {
                 bar = bar.child(
-                    div()
-                        .id("project-review-pr-link")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.primary))
-                        .hover(|s| s.opacity(0.85))
-                        .on_click({
-                            let u = url.clone();
-                            move |_, _, cx| {
-                                cx.open_url(&u);
-                            }
-                        })
-                        .child(REVIEW_PR_LABEL),
+                    embossed_button(
+                        "project-review-pr-link",
+                        REVIEW_PR_LABEL,
+                        Some(IconName::ExternalLink),
+                        EmbossedVariant::Tonal,
+                        palette,
+                        false,
+                    )
+                    .flex_shrink_0()
+                    .h(px(32.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .on_click({
+                        let u = url.clone();
+                        move |_, _, cx| {
+                            cx.open_url(&u);
+                        }
+                    }),
                 );
             } else {
                 let on_pr = callbacks.on_review_action.clone();
                 let tid_pr = task.id.clone();
                 bar = bar.child(
-                    div()
-                        .id("project-review-create-pr")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .border_1()
-                        .border_color(line)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_background))
-                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                        .on_click(move |_, window, app| {
-                            on_pr(
-                                ReviewUiAction::CreatePr {
-                                    task_id: tid_pr.clone(),
-                                },
-                                window,
-                                app,
-                            )
-                        })
-                        .child(REVIEW_PR_LABEL),
+                    embossed_button(
+                        "project-review-create-pr",
+                        REVIEW_PR_LABEL,
+                        Some(IconName::GitBranch),
+                        EmbossedVariant::Neutral,
+                        palette,
+                        false,
+                    )
+                    .flex_shrink_0()
+                    .h(px(32.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .on_click(move |_, window, app| {
+                        on_pr(
+                            ReviewUiAction::CreatePr {
+                                task_id: tid_pr.clone(),
+                            },
+                            window,
+                            app,
+                        )
+                    }),
                 );
             }
         }
@@ -3488,11 +3278,7 @@ fn empty_projects(
                 .items_center()
                 .gap(px(GestuSpacing::MD))
                 .px(px(GestuSpacing::XL))
-                .child(icon(
-                    IconName::Folder,
-                    px(36.0),
-                    argb_to_hsla(palette.on_surface_variant),
-                ))
+                .child(section_icon_tile(IconName::Folder, 48.0, 24.0, palette))
                 .child(
                     div()
                         .text_size(px(13.5))
@@ -3502,28 +3288,17 @@ fn empty_projects(
                         .child(EMPTY_PROJECTS_TEXT),
                 )
                 .child(
-                    div()
-                        .id("project-pick-folder-btn")
-                        .cursor_pointer()
-                        .px(px(14.0))
-                        .py(px(7.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(palette.primary))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_primary))
-                        .hover(|s| s.opacity(0.90))
-                        .on_click(move |_, _, app| on_new(app))
-                        .child(icon(
-                            IconName::FolderPlus,
-                            px(14.0),
-                            argb_to_hsla(palette.on_primary),
-                        ))
-                        .child("Pick a folder"),
+                    embossed_button(
+                        "project-pick-folder-btn",
+                        "Pick a folder",
+                        Some(IconName::FolderPlus),
+                        EmbossedVariant::Primary,
+                        palette,
+                        false,
+                    )
+                    .rounded(px(GestuRadius::PILL))
+                    .px(px(16.0))
+                    .on_click(move |_, _, app| on_new(app)),
                 )
                 .when_some(state.error.clone(), |el, err| {
                     el.child(
@@ -3571,15 +3346,12 @@ fn task_card(
     let date = short_date(task.created_at);
     let conversation_id = task.conversation_id.clone();
 
-    let mut card = div()
+    let pal = *palette;
+    let mut card = card_plate(palette)
         .id(SharedString::from(format!("project-task-{}", task.id)))
         .w_full()
         .min_w_0()
         .p(px(GestuSpacing::MD))
-        .rounded(px(GestuRadius::CARD))
-        .border_1()
-        .border_color(hairline(palette))
-        .bg(argb_to_hsla(palette.surface_container_low))
         .flex()
         .flex_col()
         .gap(px(GestuSpacing::SM));
@@ -3591,7 +3363,8 @@ fn task_card(
         let tid = task.id.clone();
         card = card
             .cursor_pointer()
-            .hover(|s| s.bg(argb_to_hsla(palette.surface_container)))
+            .hover(move |s| style_embossed_hover(s, EmbossedVariant::Neutral, &pal))
+            .active(move |s| style_embossed_active(s, EmbossedVariant::Neutral, &pal))
             .on_click(move |_, window, app| {
                 on_review(ReviewUiAction::Open(tid.clone()), window, app)
             });
@@ -3599,7 +3372,8 @@ fn task_card(
         let ctrl_open = ctrl.clone();
         card = card
             .cursor_pointer()
-            .hover(|s| s.bg(argb_to_hsla(palette.surface_container)))
+            .hover(move |s| style_embossed_hover(s, EmbossedVariant::Neutral, &pal))
+            .active(move |s| style_embossed_active(s, EmbossedVariant::Neutral, &pal))
             .on_click(move |_, _, app| {
                 // `select_conversation` loads the conversation and switches
                 // the active route to Chat (state.rs).
@@ -3671,60 +3445,56 @@ fn task_card(
         .child(div().flex_1());
     meta = meta.when(task.status == WorkTaskStatus::Running, move |el| {
         el.child(
-            div()
-                .id(SharedString::from(format!(
-                    "project-task-stop-{}",
-                    tid_stop_job.clone()
-                )))
-                .cursor_pointer()
-                .flex_shrink_0()
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(GestuRadius::PILL))
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(argb_to_hsla(palette.error))
-                .hover(|s| s.bg(argb_alpha(palette.error, 0.08)))
-                .on_click(move |_, window, app| {
-                    app.stop_propagation();
-                    on_stop_job(
-                        ReviewUiAction::CancelDispatch {
-                            task_id: tid_stop_job.clone(),
-                        },
-                        window,
-                        app,
-                    )
-                })
-                .child(STOP_JOB_LABEL),
+            embossed_button(
+                SharedString::from(format!("project-task-stop-{}", tid_stop_job.clone())),
+                STOP_JOB_LABEL,
+                Some(IconName::CircleStop),
+                EmbossedVariant::Danger,
+                palette,
+                false,
+            )
+            .flex_shrink_0()
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(GestuRadius::PILL))
+            .text_size(px(12.0))
+            .on_click(move |_, window, app| {
+                app.stop_propagation();
+                on_stop_job(
+                    ReviewUiAction::CancelDispatch {
+                        task_id: tid_stop_job.clone(),
+                    },
+                    window,
+                    app,
+                )
+            }),
         )
     });
     meta = meta.when(show_discard, move |el| {
         el.child(
-            div()
-                .id(SharedString::from(format!(
-                    "project-task-discard-{}",
-                    tid_discard_job.clone()
-                )))
-                .cursor_pointer()
-                .flex_shrink_0()
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(GestuRadius::PILL))
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(argb_to_hsla(palette.error))
-                .hover(|s| s.bg(argb_alpha(palette.error, 0.08)))
-                .on_click(move |_, window, app| {
-                    app.stop_propagation();
-                    on_discard_job(
-                        ReviewUiAction::Undo {
-                            task_id: tid_discard_job.clone(),
-                        },
-                        window,
-                        app,
-                    )
-                })
-                .child(DISCARD_JOB_LABEL),
+            embossed_button(
+                SharedString::from(format!("project-task-discard-{}", tid_discard_job.clone())),
+                DISCARD_JOB_LABEL,
+                Some(IconName::Trash),
+                EmbossedVariant::Danger,
+                palette,
+                false,
+            )
+            .flex_shrink_0()
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(GestuRadius::PILL))
+            .text_size(px(12.0))
+            .on_click(move |_, window, app| {
+                app.stop_propagation();
+                on_discard_job(
+                    ReviewUiAction::Undo {
+                        task_id: tid_discard_job.clone(),
+                    },
+                    window,
+                    app,
+                )
+            }),
         )
     });
 
@@ -3749,35 +3519,13 @@ fn form_chip(
     selected: bool,
     on_click: Arc<dyn Fn(&mut App) + 'static>,
 ) -> AnyElement {
-    let line = hairline(palette);
-    let mut chip = div()
-        .id(SharedString::from(id))
-        .cursor_pointer()
-        .px(px(10.0))
-        .py(px(4.0))
+    embossed_chip(SharedString::from(id), label, None, selected, false, palette)
+        .h(px(28.0))
+        .px(px(11.0))
         .rounded(px(GestuRadius::PILL))
-        .flex()
-        .flex_row()
-        .items_center()
         .text_size(px(GestuTypeScale::SMALL))
-        .font_weight(if selected {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::NORMAL
-        })
         .on_click(move |_, _, app| on_click(app))
-        .child(label);
-    chip = if selected {
-        chip.bg(argb_to_hsla(palette.primary))
-            .text_color(argb_to_hsla(palette.on_primary))
-    } else {
-        chip.bg(argb_to_hsla(palette.surface_container))
-            .border_1()
-            .border_color(line)
-            .text_color(argb_to_hsla(palette.on_surface_variant))
-            .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-    };
-    chip.into_any_element()
+        .into_any_element()
 }
 
 fn schedule_kind_slug(kind: ScheduleKind) -> &'static str {
@@ -3830,11 +3578,12 @@ fn scheduled_section(
         );
     }
     for task in &scheduled {
+        let _ = line;
         let on_delete = callbacks.on_delete_scheduled.clone();
         let on_edit = callbacks.on_edit_scheduled.clone();
         let tid = task.id.clone();
         let tid_edit = task.id.clone();
-        let mut row = div()
+        let mut row = card_plate(palette)
             .id(SharedString::from(format!(
                 "project-scheduled-row-{}",
                 task.id
@@ -3843,10 +3592,6 @@ fn scheduled_section(
             .min_w_0()
             .px(px(GestuSpacing::MD))
             .py(px(GestuSpacing::SM))
-            .rounded(px(GestuRadius::CARD))
-            .border_1()
-            .border_color(line)
-            .bg(argb_to_hsla(palette.surface_container_low))
             .flex()
             .flex_row()
             .items_center()
@@ -3883,44 +3628,33 @@ fn scheduled_section(
             );
         }
         row = row.child(
-            div()
-                .id(SharedString::from(format!(
-                    "project-scheduled-edit-{}",
-                    task.id
-                )))
-                .cursor_pointer()
-                .flex_shrink_0()
-                .px(px(8.0))
-                .py(px(2.0))
-                .rounded(px(GestuRadius::PILL))
-                .text_size(px(GestuTypeScale::SMALL))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(argb_to_hsla(palette.on_surface_variant))
-                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                .on_click(move |_, window, app| on_edit(tid_edit.clone(), window, app))
-                .child(EDIT_LABEL),
+            embossed_button(
+                SharedString::from(format!("project-scheduled-edit-{}", task.id)),
+                EDIT_LABEL,
+                None,
+                EmbossedVariant::Ghost,
+                palette,
+                false,
+            )
+            .flex_shrink_0()
+            .h(px(26.0))
+            .px(px(9.0))
+            .rounded(px(GestuRadius::PILL))
+            .text_size(px(GestuTypeScale::SMALL))
+            .on_click(move |_, window, app| on_edit(tid_edit.clone(), window, app)),
         );
         row = row.child(
-            div()
-                .id(SharedString::from(format!(
-                    "project-scheduled-delete-{}",
-                    task.id
-                )))
-                .cursor_pointer()
-                .flex_shrink_0()
-                .w(px(24.0))
-                .h(px(24.0))
-                .rounded(px(GestuRadius::SMALL))
-                .flex()
-                .items_center()
-                .justify_center()
-                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                .on_click(move |_, _, app| on_delete(tid.clone(), app))
-                .child(icon(
-                    IconName::Trash,
-                    px(12.0),
-                    argb_to_hsla(palette.on_surface_variant),
-                )),
+            embossed_icon_button(
+                SharedString::from(format!("project-scheduled-delete-{}", task.id)),
+                IconName::Trash,
+                26.0,
+                12.5,
+                EmbossedVariant::Ghost,
+                false,
+                palette,
+            )
+            .rounded(px(GestuRadius::SMALL))
+            .on_click(move |_, _, app| on_delete(tid.clone(), app)),
         );
         section = section.child(row);
     }
@@ -3937,8 +3671,6 @@ fn scheduled_form(
     state: &ProjectsUiState,
     callbacks: &ProjectsCallbacks,
 ) -> AnyElement {
-    let line = hairline(palette);
-
     let mut kind_chips = div().flex().flex_row().gap(px(GestuSpacing::SM));
     for kind in ScheduleKind::ALL.iter().copied() {
         let on_kind = callbacks.on_scheduled_kind_change.clone();
@@ -3965,24 +3697,16 @@ fn scheduled_form(
         )
         .child(kind_chips);
 
-    let mut form = div()
+    let mut form = card_plate(palette)
         .w_full()
         .min_w_0()
         .p(px(GestuSpacing::MD))
-        .rounded(px(GestuRadius::CARD))
-        .border_1()
-        .border_color(line)
-        .bg(argb_to_hsla(palette.surface_container_low))
         .flex()
         .flex_col()
         .gap(px(GestuSpacing::SM))
         .child(
-            div()
+            recessed_well(palette)
                 .w_full()
-                .rounded(px(GestuRadius::CONTROL))
-                .bg(argb_to_hsla(palette.surface_container))
-                .border_1()
-                .border_color(line)
                 .px(px(10.0))
                 .py(px(6.0))
                 .child(
@@ -4011,12 +3735,9 @@ fn scheduled_form(
     let on_create = callbacks.on_create_scheduled.clone();
     form = form
         .child(
-            div()
+            recessed_well(palette)
                 .w(px(110.0))
                 .rounded(px(GestuRadius::SMALL))
-                .bg(argb_to_hsla(palette.surface_container))
-                .border_1()
-                .border_color(line)
                 .px(px(10.0))
                 .py(px(6.0))
                 .child(
@@ -4064,42 +3785,41 @@ fn scheduled_form(
     if editing {
         let on_cancel_edit = callbacks.on_cancel_scheduled_edit.clone();
         bottom = bottom.child(
-            div()
-                .id("project-scheduled-cancel-edit")
-                .cursor_pointer()
-                .flex_shrink_0()
-                .px(px(14.0))
-                .py(px(7.0))
-                .rounded(px(GestuRadius::PILL))
-                .border_1()
-                .border_color(line)
-                .text_size(px(GestuTypeScale::SMALL))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(argb_to_hsla(palette.on_surface_variant))
-                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                .on_click(move |_, window, app| on_cancel_edit(window, app))
-                .child(CANCEL_EDIT_LABEL),
+            embossed_button(
+                "project-scheduled-cancel-edit",
+                CANCEL_EDIT_LABEL,
+                None,
+                EmbossedVariant::Neutral,
+                palette,
+                false,
+            )
+            .flex_shrink_0()
+            .h(px(30.0))
+            .px(px(14.0))
+            .rounded(px(GestuRadius::PILL))
+            .text_size(px(GestuTypeScale::SMALL))
+            .on_click(move |_, window, app| on_cancel_edit(window, app)),
         );
     }
     bottom = bottom.child(
-        div()
-            .id("project-scheduled-submit")
-            .cursor_pointer()
-            .flex_shrink_0()
-            .px(px(14.0))
-            .py(px(7.0))
-            .rounded(px(GestuRadius::PILL))
-            .bg(argb_to_hsla(palette.primary))
-            .text_size(px(GestuTypeScale::SMALL))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(argb_to_hsla(palette.on_primary))
-            .hover(|s| s.opacity(0.90))
-            .on_click(move |_, window, app| on_create(window, app))
-            .child(if editing {
+        embossed_button(
+            "project-scheduled-submit",
+            if editing {
                 SAVE_CHANGES_LABEL
             } else {
                 SCHEDULE_SUBMIT_LABEL
-            }),
+            },
+            None,
+            EmbossedVariant::Primary,
+            palette,
+            false,
+        )
+        .flex_shrink_0()
+        .h(px(30.0))
+        .px(px(14.0))
+        .rounded(px(GestuRadius::PILL))
+        .text_size(px(GestuTypeScale::SMALL))
+        .on_click(move |_, window, app| on_create(window, app)),
     );
     form.child(bottom).into_any_element()
 }
@@ -4112,39 +3832,23 @@ fn preset_chips(
     id_prefix: &str,
     on_change: Arc<dyn Fn(SafetyPreset, &mut App) + 'static>,
 ) -> AnyElement {
-    let line = hairline(palette);
     let mut chips = div().flex().flex_row().gap(px(GestuSpacing::SM));
     for preset in SafetyPreset::ALL.iter().copied() {
         let is_selected = preset == selected;
         let on_preset = on_change.clone();
-        let mut chip = div()
-            .id(SharedString::from(format!("{id_prefix}{}", preset.id())))
-            .cursor_pointer()
-            .px(px(12.0))
-            .py(px(5.0))
-            .rounded(px(GestuRadius::PILL))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(5.0))
-            .text_size(px(GestuTypeScale::SMALL))
-            .font_weight(if is_selected {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            })
-            .on_click(move |_, _, app| on_preset(preset, app))
-            .child(preset_label(preset));
-        chip = if is_selected {
-            chip.bg(argb_to_hsla(palette.primary))
-                .text_color(argb_to_hsla(palette.on_primary))
-        } else {
-            chip.bg(argb_to_hsla(palette.surface_container))
-                .border_1()
-                .border_color(line)
-                .text_color(argb_to_hsla(palette.on_surface_variant))
-                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-        };
+        let chip = embossed_chip(
+            SharedString::from(format!("{id_prefix}{}", preset.id())),
+            preset_label(preset),
+            None,
+            is_selected,
+            false,
+            palette,
+        )
+        .h(px(28.0))
+        .px(px(12.0))
+        .rounded(px(GestuRadius::PILL))
+        .text_size(px(GestuTypeScale::SMALL))
+        .on_click(move |_, _, app| on_preset(preset, app));
         chips = chips.child(chip);
     }
     chips.into_any_element()
@@ -4177,12 +3881,8 @@ fn new_job_form(
         .flex_col()
         .gap(px(GestuSpacing::SM))
         .child(
-            div()
+            recessed_well(palette)
                 .w_full()
-                .rounded(px(GestuRadius::CONTROL))
-                .bg(argb_to_hsla(palette.surface_container))
-                .border_1()
-                .border_color(line)
                 .px(px(10.0))
                 .py(px(6.0))
                 .child(
@@ -4201,29 +3901,20 @@ fn new_job_form(
                 .gap(px(GestuSpacing::MD))
                 .child(chips)
                 .child(
-                    div()
-                        .id("project-start-job-btn")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(14.0))
-                        .py(px(7.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(palette.primary))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(GestuTypeScale::SMALL))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_primary))
-                        .hover(|s| s.opacity(0.90))
-                        .on_click(move |_, window, app| on_start(window, app))
-                        .child(icon(
-                            IconName::Play,
-                            px(13.0),
-                            argb_to_hsla(palette.on_primary),
-                        ))
-                        .child("Start job"),
+                    embossed_button(
+                        "project-start-job-btn",
+                        "Start job",
+                        Some(IconName::Play),
+                        EmbossedVariant::Primary,
+                        palette,
+                        false,
+                    )
+                    .flex_shrink_0()
+                    .h(px(32.0))
+                    .px(px(14.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .text_size(px(GestuTypeScale::SMALL))
+                    .on_click(move |_, window, app| on_start(window, app)),
                 ),
         )
         .child(

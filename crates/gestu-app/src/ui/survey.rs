@@ -15,9 +15,13 @@ use crate::market_survey::{
     SURVEY_JOB_OPTIONS, SURVEY_SOURCE_OPTIONS,
 };
 use crate::pro_checkout::ProBilling;
-use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
+use crate::theme::{GestuPalette, argb_to_hsla};
 use crate::ui::settings::{action_pill, action_pill_icon, chip_pill};
-use crate::ui::tokens::{GestuRadius, GestuSpacing};
+use crate::ui::tokens::{
+    CalloutTone, EmbossedVariant, GestuRadius, GestuSpacing, bar_hairline, callout_box, card_plate,
+    embossed_button, hero_card_plate, keycap_badge, modal_backdrop, recessed_well,
+    section_icon_tile,
+};
 
 pub const SURVEY_STEP_COUNT: usize = 5;
 pub const SURVEY_REWARD_STEP: usize = 5;
@@ -153,7 +157,6 @@ pub fn render_survey_overlay(
         return None;
     }
 
-    let line = hairline(palette);
     let is_reward = state.step >= SURVEY_REWARD_STEP;
     let on_dismiss_bg = callbacks.on_dismiss.clone();
     let on_dismiss_btn = callbacks.on_dismiss.clone();
@@ -192,28 +195,33 @@ pub fn render_survey_overlay(
         let on_done = callbacks.on_dismiss.clone();
         div()
             .w_full()
-            .px(px(GestuSpacing::XL))
-            .py(px(GestuSpacing::MD))
-            .border_t_1()
-            .border_color(line)
             .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
+            .flex_col()
+            .child(bar_hairline(palette))
             .child(
                 div()
-                    .text_size(px(11.5))
-                    .text_color(argb_to_hsla(palette.on_surface_variant))
-                    .child("We'll never show this popup again."),
+                    .w_full()
+                    .px(px(GestuSpacing::XL))
+                    .py(px(GestuSpacing::MD))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .child("We'll never show this popup again."),
+                    )
+                    .child(action_pill(
+                        "survey-done-btn",
+                        "Done",
+                        false,
+                        false,
+                        palette,
+                        move |_, app| on_done(app),
+                    )),
             )
-            .child(action_pill(
-                "survey-done-btn",
-                "Done",
-                false,
-                false,
-                palette,
-                move |_, app| on_done(app),
-            ))
     } else {
         let on_skip = callbacks.on_dismiss.clone();
         let on_back = callbacks.on_back.clone();
@@ -225,94 +233,100 @@ pub fn render_survey_overlay(
 
         div()
             .w_full()
-            .px(px(GestuSpacing::XL))
-            .py(px(GestuSpacing::MD))
-            .border_t_1()
-            .border_color(line)
             .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(GestuSpacing::SM))
+            .flex_col()
+            .child(bar_hairline(palette))
             .child(
                 div()
+                    .w_full()
+                    .px(px(GestuSpacing::XL))
+                    .py(px(GestuSpacing::MD))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(action_pill(
-                        "survey-skip-btn",
-                        "Not now",
-                        false,
-                        false,
-                        palette,
-                        move |_, app| on_skip(app),
-                    ))
-                    .when(!is_first, |el| {
-                        el.child(action_pill(
-                            "survey-back-btn",
-                            "Back",
-                            false,
+                    .justify_between()
+                    .gap(px(GestuSpacing::SM))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(action_pill(
+                                "survey-skip-btn",
+                                "Not now",
+                                false,
+                                false,
+                                palette,
+                                move |_, app| on_skip(app),
+                            ))
+                            .when(!is_first, |el| {
+                                el.child(action_pill_icon(
+                                    "survey-back-btn",
+                                    Some(IconName::ArrowLeft),
+                                    "Back",
+                                    false,
+                                    false,
+                                    palette,
+                                    move |_, app| on_back(app),
+                                ))
+                            }),
+                    )
+                    .child(if is_last {
+                        embossed_button(
+                            "survey-submit-btn",
+                            if submitting {
+                                "Sending…"
+                            } else {
+                                "Submit & get 10% off"
+                            },
+                            Some(IconName::Sparkles),
+                            EmbossedVariant::Primary,
+                            palette,
+                            submitting,
+                        )
+                        .on_click(move |_, _, app| {
+                            if !submitting {
+                                on_submit(app);
+                            }
+                        })
+                        .into_any_element()
+                    } else {
+                        action_pill_icon(
+                            "survey-next-btn",
+                            Some(IconName::ArrowRight),
+                            "Next",
+                            true,
                             false,
                             palette,
-                            move |_, app| on_back(app),
-                        ))
+                            move |_, app| on_next(app),
+                        )
+                        .into_any_element()
                     }),
             )
-            .child(if is_last {
-                action_pill_icon(
-                    "survey-submit-btn",
-                    Some(IconName::Sparkles),
-                    if submitting {
-                        "Sending…"
-                    } else {
-                        "Submit & get 10% off"
-                    },
-                    true,
-                    false,
-                    palette,
-                    move |_, app| {
-                        if !submitting {
-                            on_submit(app);
-                        }
-                    },
-                )
-                .into_any_element()
-            } else {
-                action_pill_icon(
-                    "survey-next-btn",
-                    None,
-                    "Next",
-                    true,
-                    false,
-                    palette,
-                    move |_, app| on_next(app),
-                )
-                .into_any_element()
-            })
+    };
+
+    let card_shell = if is_reward {
+        hero_card_plate(palette)
+    } else {
+        card_plate(palette)
     };
 
     Some(
-        div()
+        modal_backdrop(palette)
             .id("survey-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(argb_alpha(0xFF00_0000, 0.68))
             .flex()
             .items_center()
             .justify_center()
             .p(px(24.0))
             .on_click(move |_, _, app| on_dismiss_bg(app))
             .child(
-                div()
+                card_shell
                     .id("survey-card")
                     .w(px(580.0))
                     .max_w(px(580.0))
                     .max_h(px(560.0))
                     .rounded(px(GestuRadius::SHEET))
-                    .border_1()
-                    .border_color(line)
-                    .bg(argb_to_hsla(palette.surface_container))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -322,8 +336,6 @@ pub fn render_survey_overlay(
                             .w_full()
                             .px(px(GestuSpacing::XL))
                             .py(px(GestuSpacing::MD))
-                            .border_b_1()
-                            .border_color(line)
                             .flex()
                             .flex_col()
                             .gap(px(10.0))
@@ -337,22 +349,41 @@ pub fn render_survey_overlay(
                                     .child(
                                         div()
                                             .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(section_icon_tile(
+                                                if is_reward {
+                                                    IconName::Sparkles
+                                                } else {
+                                                    IconName::MessageSquare
+                                                },
+                                                34.0,
+                                                16.0,
+                                                palette,
+                                            ))
                                             .child(
                                                 div()
-                                                    .text_size(px(16.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(argb_to_hsla(palette.on_background))
-                                                    .child(header_title),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .text_color(argb_to_hsla(
-                                                        palette.on_surface_variant,
-                                                    ))
-                                                    .child(header_sub),
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(16.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(argb_to_hsla(
+                                                                palette.on_background,
+                                                            ))
+                                                            .child(header_title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .text_color(argb_to_hsla(
+                                                                palette.on_surface_variant,
+                                                            ))
+                                                            .child(header_sub),
+                                                    ),
                                             ),
                                     )
                                     .child(
@@ -362,44 +393,33 @@ pub fn render_survey_overlay(
                                             .items_center()
                                             .gap(px(8.0))
                                             .when(!is_reward, |el| {
-                                                el.child(
-                                                    div()
-                                                        .px(px(8.0))
-                                                        .py(px(3.0))
-                                                        .rounded(px(GestuRadius::SMALL))
-                                                        .bg(argb_to_hsla(
-                                                            palette.surface_container_high,
-                                                        ))
-                                                        .text_size(px(11.5))
-                                                        .text_color(argb_to_hsla(
-                                                            palette.on_surface_variant,
-                                                        ))
-                                                        .child(format!(
-                                                            "{} / {SURVEY_STEP_COUNT}",
-                                                            state.step + 1
-                                                        )),
-                                                )
+                                                el.child(keycap_badge(
+                                                    format!(
+                                                        "{} / {SURVEY_STEP_COUNT}",
+                                                        state.step + 1
+                                                    ),
+                                                    palette,
+                                                ))
                                             })
                                             .child(
-                                                div()
-                                                    .id("survey-close-btn")
-                                                    .cursor_pointer()
-                                                    .px(px(9.0))
-                                                    .py(px(3.0))
-                                                    .rounded(px(GestuRadius::SMALL))
-                                                    .bg(argb_to_hsla(
-                                                        palette.surface_container_high,
-                                                    ))
-                                                    .text_size(px(12.0))
-                                                    .text_color(argb_to_hsla(palette.on_background))
-                                                    .hover(|s| s.opacity(0.90))
-                                                    .on_click(move |_, _, app| on_dismiss_btn(app))
-                                                    .child("Close"),
+                                                embossed_button(
+                                                    "survey-close-btn",
+                                                    "Close",
+                                                    Some(IconName::X),
+                                                    EmbossedVariant::Neutral,
+                                                    palette,
+                                                    false,
+                                                )
+                                                .h(px(28.0))
+                                                .px(px(10.0))
+                                                .text_size(px(12.0))
+                                                .on_click(move |_, _, app| on_dismiss_btn(app)),
                                             ),
                                     ),
                             )
                             .when_some(progress, |el, bar| el.child(bar)),
                     )
+                    .child(bar_hairline(palette))
                     .child(body)
                     .child(footer),
             )
@@ -413,7 +433,6 @@ fn render_step_body(
     inputs: &SurveyInputs,
     callbacks: &SurveyCallbacks,
 ) -> AnyElement {
-    let line = hairline(palette);
     let step = state.step.min(SURVEY_STEP_COUNT - 1);
     let (title, subtitle, _note_ph) = step_meta(step);
 
@@ -523,28 +542,20 @@ fn render_step_body(
         )
         .child(chips)
         .child(
-            div()
+            recessed_well(palette)
                 .w_full()
-                .rounded(px(GestuRadius::CONTROL))
-                .bg(argb_to_hsla(palette.surface_container_low))
-                .border_1()
-                .border_color(line)
                 .px(px(10.0))
-                .py(px(7.0))
+                .py(px(5.0))
                 .child(Input::new(note_input).appearance(false).bordered(false)),
         );
 
     if step + 1 == SURVEY_STEP_COUNT {
         content = content
             .child(
-                div()
+                recessed_well(palette)
                     .w_full()
-                    .rounded(px(GestuRadius::CONTROL))
-                    .bg(argb_to_hsla(palette.surface_container_low))
-                    .border_1()
-                    .border_color(line)
                     .px(px(10.0))
-                    .py(px(7.0))
+                    .py(px(5.0))
                     .child(Input::new(&inputs.email).appearance(false).bordered(false)),
             )
             .child(
@@ -558,17 +569,13 @@ fn render_step_body(
     }
 
     if let Some(err) = state.error.as_deref() {
-        content = content.child(
-            div()
-                .w_full()
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(GestuRadius::CONTROL))
-                .bg(argb_to_hsla(palette.error_container))
-                .text_size(px(12.0))
-                .text_color(argb_to_hsla(palette.on_error_container))
-                .child(err.to_string()),
-        );
+        content = content.child(callout_box(
+            CalloutTone::Error,
+            None,
+            None,
+            err.to_string(),
+            palette,
+        ));
     }
 
     content.into_any_element()
@@ -579,7 +586,6 @@ fn render_reward_body(
     palette: &GestuPalette,
     callbacks: &SurveyCallbacks,
 ) -> AnyElement {
-    let line = hairline(palette);
     let mut content = div()
         .flex_1()
         .min_h_0()
@@ -599,25 +605,18 @@ fn render_reward_body(
         let sub_tile = |billing: ProBilling, title: &'static str, primary: bool| {
             let on_sub = callbacks.on_subscribe.clone();
             let code_for_sub = Some(code.clone());
-            div()
-                .flex_1()
+            let tile = if primary {
+                hero_card_plate(palette)
+            } else {
+                card_plate(palette)
+            };
+            tile.flex_1()
                 .min_w(px(155.0))
                 .p(px(12.0))
-                .rounded(px(GestuRadius::CONTROL))
-                .border_1()
-                .border_color(if primary {
-                    argb_alpha(palette.primary, 0.55)
-                } else {
-                    line
-                })
-                .bg(if primary {
-                    argb_alpha(palette.primary, 0.08)
-                } else {
-                    argb_to_hsla(palette.surface_container_low)
-                })
+                .rounded(px(GestuRadius::CHIP))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .child(
                     div()
                         .text_size(px(13.0))
@@ -631,25 +630,32 @@ fn render_reward_body(
                         .text_color(argb_to_hsla(palette.on_surface_variant))
                         .child(billing.price_label()),
                 )
-                .child(action_pill(
-                    SharedString::from(format!("survey-sub-{}", billing.plan_param())),
-                    "Apply 10% off & Subscribe",
-                    primary,
-                    false,
-                    palette,
-                    move |_, app| on_sub(billing, code_for_sub.clone(), app),
-                ))
+                .child(
+                    embossed_button(
+                        SharedString::from(format!("survey-sub-{}", billing.plan_param())),
+                        "Apply 10% off & Subscribe",
+                        None,
+                        if primary {
+                            EmbossedVariant::Primary
+                        } else {
+                            EmbossedVariant::Neutral
+                        },
+                        palette,
+                        false,
+                    )
+                    .w_full()
+                    .text_size(px(11.5))
+                    .px(px(10.0))
+                    .on_click(move |_, _, app| on_sub(billing, code_for_sub.clone(), app)),
+                )
         };
 
         content = content
             .child(
-                div()
+                hero_card_plate(palette)
                     .w_full()
                     .p(px(14.0))
-                    .rounded(px(GestuRadius::CONTROL))
-                    .border_1()
-                    .border_color(argb_alpha(palette.primary, 0.5))
-                    .bg(argb_alpha(palette.primary, 0.08))
+                    .rounded(px(GestuRadius::CHIP))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -668,20 +674,32 @@ fn render_reward_body(
                             )
                             .child(
                                 div()
+                                    .font_family("JetBrains Mono")
                                     .text_size(px(18.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(argb_to_hsla(palette.primary))
                                     .child(code.clone()),
                             ),
                     )
-                    .child(action_pill(
-                        "survey-copy-code-btn",
-                        if copied { "Copied!" } else { "Copy code" },
-                        false,
-                        false,
-                        palette,
-                        move |_, app| on_copy(copy_code.clone(), app),
-                    )),
+                    .child(
+                        embossed_button(
+                            "survey-copy-code-btn",
+                            if copied { "Copied!" } else { "Copy code" },
+                            Some(if copied {
+                                IconName::CopyCheck
+                            } else {
+                                IconName::Copy
+                            }),
+                            if copied {
+                                EmbossedVariant::Tonal
+                            } else {
+                                EmbossedVariant::Neutral
+                            },
+                            palette,
+                            false,
+                        )
+                        .on_click(move |_, _, app| on_copy(copy_code.clone(), app)),
+                    ),
             )
             .child(
                 div()

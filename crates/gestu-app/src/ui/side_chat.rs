@@ -13,10 +13,13 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use crate::icons::{IconName, icon};
+use crate::icons::IconName;
 use crate::state::AppController;
 use crate::theme::{GestuPalette, argb_to_hsla, hairline};
-use crate::ui::tokens::{GestuRadius, GestuSpacing, GestuTypeScale};
+use crate::ui::tokens::{
+    EmbossedVariant, GestuRadius, GestuSpacing, GestuTypeScale, bar_hairline, embossed_icon_button,
+    recessed_well, section_icon_tile,
+};
 
 pub const SIDE_CHAT_PLACEHOLDER: &str = "Quick question…";
 pub const SIDE_CHAT_TITLE: &str = "Side chat";
@@ -168,77 +171,100 @@ pub fn render_side_chat(
                 div()
                     .w_full()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(GestuSpacing::MD))
-                    .py(px(GestuSpacing::CONTROL))
-                    .border_b_1()
-                    .border_color(line)
+                    .flex_col()
                     .child(
                         div()
-                            .text_size(px(GestuTypeScale::BODY))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(argb_to_hsla(palette.on_background))
-                            .child(SIDE_CHAT_TITLE),
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px(px(GestuSpacing::MD))
+                            .py(px(GestuSpacing::CONTROL))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(GestuSpacing::SM))
+                                    .child(section_icon_tile(
+                                        IconName::MessageCircle,
+                                        26.0,
+                                        13.5,
+                                        palette,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(GestuTypeScale::BODY))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(argb_to_hsla(palette.on_background))
+                                            .child(SIDE_CHAT_TITLE),
+                                    ),
+                            )
+                            .child(
+                                embossed_icon_button(
+                                    "side-chat-close",
+                                    IconName::X,
+                                    28.0,
+                                    14.0,
+                                    EmbossedVariant::Ghost,
+                                    false,
+                                    palette,
+                                )
+                                .on_click(move |_, _, _cx| {
+                                    ctrl_close.side_chat_set_open(false);
+                                }),
+                            ),
                     )
-                    .child(
-                        div()
-                            .id("side-chat-close")
-                            .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(GestuRadius::CONTROL))
-                            .hover(|s| s.opacity(0.85))
-                            .text_size(px(GestuTypeScale::BODY))
-                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                            .on_click(move |_, _, _cx| {
-                                ctrl_close.side_chat_set_open(false);
-                            })
-                            .child("×"),
-                    ),
+                    .child(bar_hairline(palette)),
             )
             .child(list)
             .child(
                 div()
                     .w_full()
                     .flex()
-                    .flex_row()
-                    .items_end()
-                    .gap(px(GestuSpacing::SM))
-                    .px(px(GestuSpacing::MD))
-                    .py(px(GestuSpacing::MD))
-                    .border_t_1()
-                    .border_color(line)
-                    .on_key_down(move |ev, window, cx| {
-                        if ev.keystroke.key.as_str() == "enter" && !ev.keystroke.modifiers.shift {
-                            cx.stop_propagation();
-                            submit_side_chat(&ctrl_submit_key, &input_key, window, cx);
-                        }
-                    })
-                    .child(div().flex_1().min_w_0().child(Textarea::new(input)))
+                    .flex_col()
+                    .child(bar_hairline(palette))
                     .child(
                         div()
-                            .id("side-chat-send")
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .w(px(34.0))
-                            .h(px(34.0))
-                            .rounded(px(GestuRadius::PILL))
-                            .bg(argb_to_hsla(palette.primary))
+                            .w_full()
                             .flex()
                             .flex_row()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.opacity(0.9))
-                            .on_click(move |_, window, cx| {
-                                submit_side_chat(&ctrl_submit_btn, &input_btn, window, cx);
+                            .items_end()
+                            .gap(px(GestuSpacing::SM))
+                            .px(px(GestuSpacing::MD))
+                            .py(px(GestuSpacing::MD))
+                            .on_key_down(move |ev, window, cx| {
+                                if ev.keystroke.key.as_str() == "enter"
+                                    && !ev.keystroke.modifiers.shift
+                                {
+                                    cx.stop_propagation();
+                                    submit_side_chat(&ctrl_submit_key, &input_key, window, cx);
+                                }
                             })
-                            .child(icon(
-                                IconName::ArrowUp,
-                                px(16.0),
-                                argb_to_hsla(palette.on_primary),
-                            )),
+                            .child(
+                                recessed_well(palette)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .child(Textarea::new(input).appearance(false).bordered(false)),
+                            )
+                            .child(
+                                embossed_icon_button(
+                                    "side-chat-send",
+                                    IconName::ArrowUp,
+                                    34.0,
+                                    16.0,
+                                    EmbossedVariant::Primary,
+                                    false,
+                                    palette,
+                                )
+                                .rounded(px(GestuRadius::PILL))
+                                .on_click(move |_, window, cx| {
+                                    submit_side_chat(&ctrl_submit_btn, &input_btn, window, cx);
+                                }),
+                            ),
                     ),
             )
             .into_any_element(),

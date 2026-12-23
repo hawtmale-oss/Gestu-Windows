@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
-    AnyElement, ClipboardItem, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, StrikethroughStyle,
-    Styled, StyledText, UnderlineStyle, div, prelude::FluentBuilder as _, px,
+    AnyElement, ClipboardItem, FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled,
+    StyledText, UnderlineStyle, div, prelude::FluentBuilder as _, px,
 };
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
@@ -25,7 +25,10 @@ use crate::ui::file_paths::{
 use crate::ui::selectable_text::{
     FileContextMenuCallback, InteractiveRange, SelectableRichText, TextTarget,
 };
-use crate::ui::tokens::{GestuRadius, GestuSemantics, GestuSpacing};
+use crate::ui::tokens::{
+    CalloutTone, EmbossedVariant, GestuRadius, GestuSpacing, callout_shell, card_plate,
+    embossed_button, recessed_well, section_icon_tile,
+};
 use gpui_kit::StyledImage as _;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -720,16 +723,12 @@ fn render_block(block: &Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) -
                 math_order,
                 selection_highlight_color(palette),
             );
-            div()
+            recessed_well(palette)
                 .w_full()
                 .min_w_0()
                 .my(px(4.0))
                 .px(px(14.0))
                 .py(px(10.0))
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(line)
-                .bg(argb_to_hsla(palette.surface_container_low))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -748,22 +747,23 @@ fn render_block(block: &Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) -
                         .child(math_el),
                 )
                 .child(
-                    div()
-                        .id(copy_id)
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(7.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(line)
-                        .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
-                        .text_size(px(11.0))
-                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(raw_copy.clone()));
-                        })
-                        .child("TeX"),
+                    embossed_button(
+                        copy_id,
+                        "TeX",
+                        Some(IconName::Copy),
+                        EmbossedVariant::Neutral,
+                        palette,
+                        false,
+                    )
+                    .flex_shrink_0()
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .gap(px(4.0))
+                    .rounded(px(GestuRadius::SNUG))
+                    .text_size(px(11.0))
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(raw_copy.clone()));
+                    }),
                 )
                 .into_any_element()
         }
@@ -862,37 +862,53 @@ fn render_block(block: &Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) -
                                 .child(header_label),
                         )
                         .child(
-                            div()
-                                .id(copy_id)
-                                .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(line)
-                                .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
-                                .text_size(px(11.5))
-                                .text_color(argb_to_hsla(palette.on_surface_variant))
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        code_to_copy.clone(),
-                                    ));
-                                })
-                                .child("Copy"),
+                            embossed_button(
+                                copy_id,
+                                "Copy",
+                                Some(IconName::Copy),
+                                EmbossedVariant::Neutral,
+                                palette,
+                                false,
+                            )
+                            .flex_shrink_0()
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .gap(px(4.0))
+                            .rounded(px(GestuRadius::SNUG))
+                            .text_size(px(11.0))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    code_to_copy.clone(),
+                                ));
+                            }),
                         ),
                 )
                 .when_some(ui_parse_error, |el, reason| {
                     el.child(
-                        div()
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .border_b_1()
-                            .border_color(line)
-                            .bg(argb_alpha(palette.error_container, 0.55))
-                            .text_size(px(11.5))
-                            .text_color(argb_to_hsla(palette.on_error_container))
-                            .child(reason),
+                        div().w_full().px(px(10.0)).pt(px(8.0)).child(
+                            callout_shell(CalloutTone::Warning, palette)
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(icon(
+                                    IconName::TriangleAlert,
+                                    px(13.5),
+                                    argb_to_hsla(palette.error),
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.5))
+                                        .line_height(px(16.5))
+                                        .text_color(argb_to_hsla(palette.on_background))
+                                        .child(reason),
+                                ),
+                        ),
                     )
                 })
                 .child(
@@ -937,10 +953,13 @@ fn render_block(block: &Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) -
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(argb_to_hsla(palette.on_primary))
-                        .child(if checked { "✓" } else { "" })
+                        .when(checked, |el| {
+                            el.child(icon(
+                                IconName::Check,
+                                px(11.0),
+                                argb_to_hsla(palette.on_primary),
+                            ))
+                        })
                         .into_any_element()
                 } else {
                     match item.marker {
@@ -1006,16 +1025,12 @@ fn render_block(block: &Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) -
         }
         Block::Blockquote(inner_blocks) => {
             let content = render_blocks(inner_blocks, ctx, list_depth);
-            div()
+            callout_shell(CalloutTone::Accent, palette)
                 .w_full()
                 .min_w_0()
-                .pl(px(12.0))
-                .pr(px(10.0))
-                .py(px(6.0))
-                .rounded_r(px(8.0))
-                .border_l_2()
-                .border_color(argb_alpha(palette.primary, 0.55))
-                .bg(argb_alpha(palette.surface_container, 0.5))
+                .pl(px(14.0))
+                .pr(px(12.0))
+                .py(px(8.0))
                 .text_size(px(14.0))
                 .line_height(px(21.0))
                 .text_color(argb_to_hsla(palette.on_surface_variant))
@@ -1852,7 +1867,6 @@ fn render_widget_card(
     id: SharedString,
     streaming: bool,
 ) -> AnyElement {
-    let sem = GestuSemantics::for_palette(palette);
     let (title, notes): (String, Vec<&'static str>) = if streaming {
         // Never run the full HTML sanitizer or JSON spec expander mid-stream on every token.
         (
@@ -1884,18 +1898,15 @@ fn render_widget_card(
     let copy_btn_id = SharedString::from(format!("{id_str}-copy"));
     let code_btn_id = SharedString::from(format!("{id_str}-code"));
 
-    div()
+    card_plate(palette)
         .w_full()
         .min_w_0()
         .my(px(6.0))
-        .rounded(px(20.0))
-        .border_1()
-        .border_color(argb_alpha(palette.primary, 0.34))
-        .bg(argb_to_hsla(palette.surface_container_low))
+        .border_color(argb_alpha(palette.primary, 0.36))
         .overflow_hidden()
         .flex()
         .flex_col()
-        // Header row: 32px circular icon badge, Title + "Sandboxed" caption, frost LIVE pill, View/Hide code toggle
+        // Header row: 32px icon medallion, Title + "Sandboxed" caption, frost LIVE pill, View/Hide code toggle
         .child(
             div()
                 .w_full()
@@ -1906,22 +1917,7 @@ fn render_widget_card(
                 .flex_row()
                 .items_center()
                 .gap(px(GestuSpacing::MD))
-                .child(
-                    div()
-                        .w(px(32.0))
-                        .h(px(32.0))
-                        .flex_shrink_0()
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(palette.primary))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(
-                            IconName::Sparkles,
-                            px(16.0),
-                            argb_to_hsla(palette.on_primary),
-                        )),
-                )
+                .child(section_icon_tile(IconName::Sparkles, 32.0, 16.0, palette))
                 .child(
                     div()
                         .flex_1()
@@ -1977,48 +1973,31 @@ fn render_widget_card(
                 )
                 .when(!streaming, |hdr| {
                     hdr.child(
-                        div()
-                            .id(code_btn_id)
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(GestuRadius::SMALL))
-                            .bg(if show_code {
-                                argb_to_hsla(palette.secondary_container)
+                        embossed_button(
+                            code_btn_id,
+                            if show_code { "Hide code" } else { "View code" },
+                            Some(IconName::Code),
+                            if show_code {
+                                EmbossedVariant::Tonal
                             } else {
-                                argb_to_hsla(palette.surface_container)
-                            })
-                            .border_1()
-                            .border_color(line)
-                            .hover(|s| s.opacity(0.90))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(11.0))
-                            .text_color(if show_code {
-                                argb_to_hsla(palette.on_secondary_container)
-                            } else {
-                                argb_to_hsla(palette.on_surface_variant)
-                            })
-                            .on_click(move |_, _, app| {
-                                let mut set = lock_recover(&widget_code_open());
-                                if !set.remove(&id_toggle) {
-                                    set.insert(id_toggle.clone());
-                                }
-                                app.refresh_windows();
-                            })
-                            .child(icon(
-                                IconName::Code,
-                                px(12.0),
-                                if show_code {
-                                    argb_to_hsla(palette.on_secondary_container)
-                                } else {
-                                    argb_to_hsla(palette.on_surface_variant)
-                                },
-                            ))
-                            .child(if show_code { "Hide code" } else { "View code" }),
+                                EmbossedVariant::Neutral
+                            },
+                            palette,
+                            false,
+                        )
+                        .flex_shrink_0()
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .gap(px(5.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .text_size(px(11.0))
+                        .on_click(move |_, _, app| {
+                            let mut set = lock_recover(&widget_code_open());
+                            if !set.remove(&id_toggle) {
+                                set.insert(id_toggle.clone());
+                            }
+                            app.refresh_windows();
+                        }),
                     )
                 }),
         )
@@ -2129,118 +2108,74 @@ fn render_widget_card(
                         .items_center()
                         .gap(px(GestuSpacing::SM))
                         .child(
-                            div()
-                                .id(open_btn_id)
-                                .cursor_pointer()
-                                .px(px(14.0))
-                                .py(px(7.0))
-                                .rounded(px(GestuRadius::PILL))
-                                .bg(argb_to_hsla(palette.primary))
-                                .hover(|s| s.opacity(0.90))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.on_primary))
-                                .on_click(move |_, _, _| {
-                                    crate::live_widget::open_from_card(&source_open, &pal);
-                                })
-                                .child(icon(
-                                    IconName::ExternalLink,
-                                    px(13.0),
-                                    argb_to_hsla(palette.on_primary),
-                                ))
-                                .child("Open Live Window"),
+                            embossed_button(
+                                open_btn_id,
+                                "Open Live Window",
+                                Some(IconName::ExternalLink),
+                                EmbossedVariant::Primary,
+                                palette,
+                                false,
+                            )
+                            .h(px(32.0))
+                            .px(px(14.0))
+                            .rounded(px(GestuRadius::PILL))
+                            .text_size(px(12.0))
+                            .on_click(move |_, _, _| {
+                                crate::live_widget::open_from_card(&source_open, &pal);
+                            }),
                         )
                         .child(
-                            div()
-                                .id(save_btn_id)
-                                .cursor_pointer()
-                                .px(px(12.0))
-                                .py(px(7.0))
-                                .rounded(px(GestuRadius::PILL))
-                                .bg(if is_saved {
-                                    argb_to_hsla(sem.status_ok_container)
-                                } else {
-                                    argb_to_hsla(palette.surface_container)
-                                })
-                                .border_1()
-                                .border_color(if is_saved {
-                                    argb_alpha(sem.status_ok, 0.45)
-                                } else {
-                                    line
-                                })
-                                .hover(|s| s.opacity(0.90))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if is_saved {
-                                    argb_to_hsla(sem.on_status_ok_container)
-                                } else {
-                                    argb_to_hsla(palette.on_background)
-                                })
-                                .on_click(move |_, _, app| {
-                                    crate::ui::studio::save_live_widget_to_studio(
-                                        &title_save,
-                                        &source_save,
-                                    );
-                                    lock_recover(&widget_saved_ids()
-                                        )
-                                        .insert(id_save_mark.clone());
-                                    app.refresh_windows();
-                                })
-                                .child(icon(
-                                    if is_saved {
-                                        IconName::Check
-                                    } else {
-                                        IconName::Bookmark
-                                    },
-                                    px(12.5),
-                                    if is_saved {
-                                        argb_to_hsla(sem.on_status_ok_container)
-                                    } else {
-                                        argb_to_hsla(palette.primary)
-                                    },
-                                ))
-                                .child(if is_saved {
+                            embossed_button(
+                                save_btn_id,
+                                if is_saved {
                                     "Saved to Studio"
                                 } else {
                                     "Save to Studio"
+                                },
+                                Some(if is_saved {
+                                    IconName::Check
+                                } else {
+                                    IconName::Bookmark
                                 }),
+                                if is_saved {
+                                    EmbossedVariant::Tonal
+                                } else {
+                                    EmbossedVariant::Neutral
+                                },
+                                palette,
+                                false,
+                            )
+                            .h(px(32.0))
+                            .px(px(12.0))
+                            .rounded(px(GestuRadius::PILL))
+                            .text_size(px(12.0))
+                            .on_click(move |_, _, app| {
+                                crate::ui::studio::save_live_widget_to_studio(
+                                    &title_save,
+                                    &source_save,
+                                );
+                                lock_recover(&widget_saved_ids()).insert(id_save_mark.clone());
+                                app.refresh_windows();
+                            }),
                         )
                         .child(
-                            div()
-                                .id(copy_btn_id)
-                                .cursor_pointer()
-                                .px(px(11.0))
-                                .py(px(7.0))
-                                .rounded(px(GestuRadius::PILL))
-                                .bg(argb_to_hsla(palette.surface_container))
-                                .border_1()
-                                .border_color(line)
-                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(12.0))
-                                .text_color(argb_to_hsla(palette.on_surface_variant))
-                                .on_click(move |_, _, app| {
-                                    app.write_to_clipboard(ClipboardItem::new_string(
-                                        source_copy.clone(),
-                                    ));
-                                })
-                                .child(icon(
-                                    IconName::Copy,
-                                    px(12.5),
-                                    argb_to_hsla(palette.on_surface_variant),
-                                ))
-                                .child("Copy HTML"),
+                            embossed_button(
+                                copy_btn_id,
+                                "Copy HTML",
+                                Some(IconName::Copy),
+                                EmbossedVariant::Neutral,
+                                palette,
+                                false,
+                            )
+                            .h(px(32.0))
+                            .px(px(12.0))
+                            .rounded(px(GestuRadius::PILL))
+                            .text_size(px(12.0))
+                            .on_click(move |_, _, app| {
+                                app.write_to_clipboard(ClipboardItem::new_string(
+                                    source_copy.clone(),
+                                ));
+                            }),
                         ),
                 )
                 .into_any_element()

@@ -10,13 +10,17 @@ use gestu_storage::models::{CanvasBackground, ThemeMode};
 use gestu_storage::settings::DEFAULT_SOUL;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::{
-    App, Div, FontWeight, ParentElement, Styled, Window, div, prelude::FluentBuilder as _, px,
+    App, Div, FontWeight, ParentElement, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::icons::{IconName, icon};
 use crate::state::{AppController, SettingsSection, UiNotification};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline, parse_hex_argb};
-use crate::ui::tokens::{GestuRadius, GestuSemantics, page_header, pill_switch};
+use crate::ui::tokens::{
+    CalloutTone, GestuRadius, GestuSemantics, callout_shell, embossed_chip, page_header,
+    pill_switch,
+};
 
 use super::backup_crypto::{decrypt_backup_bytes, encrypt_backup_gss1, encrypt_portable_backup};
 use super::components::{
@@ -475,14 +479,10 @@ pub fn render_general(
                 })
                 .when(full_access, |el| {
                     el.child(
-                        div()
+                        callout_shell(CalloutTone::Error, palette)
                             .w_full()
                             .px(px(12.0))
                             .py(px(9.0))
-                            .rounded(px(GestuRadius::CONTROL))
-                            .border_1()
-                            .border_color(argb_alpha(palette.error, 0.55))
-                            .bg(argb_to_hsla(palette.error_container))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -490,7 +490,7 @@ pub fn render_general(
                             .child(icon(
                                 IconName::ShieldAlert,
                                 px(16.0),
-                                argb_to_hsla(palette.on_error_container),
+                                argb_to_hsla(palette.error),
                             ))
                             .child(
                                 div()
@@ -802,14 +802,10 @@ pub fn render_general(
                 )
                 // Plaintext JSON Export / Import (with clear warning & off-UI-thread I/O)
                 .child(
-                    div()
+                    callout_shell(CalloutTone::Warning, palette)
                         .w_full()
                         .px(px(12.0))
                         .py(px(10.0))
-                        .rounded(px(GestuRadius::CONTROL))
-                        .border_1()
-                        .border_color(argb_alpha(sem.status_warn, 0.35))
-                        .bg(argb_alpha(sem.status_warn_container, 0.65))
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
@@ -821,12 +817,13 @@ pub fn render_general(
                                 .gap(px(7.0))
                                 .child(icon(
                                     IconName::TriangleAlert,
-                                    px(14.0),
-                                    argb_to_hsla(sem.on_status_warn_container),
+                                    px(14.5),
+                                    argb_to_hsla(sem.status_warn),
                                 ))
                                 .child(
                                     div()
                                         .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(argb_to_hsla(sem.on_status_warn_container))
                                         .child("Plaintext JSON may expose API keys, email passwords and chats. Prefer encrypted backups."),
                                 ),
@@ -2634,21 +2631,23 @@ pub fn render_voice(
                 ] {
                     let active_preset = (pause_timeout - secs).abs() < 0.15;
                     let c_p = ctrl.clone();
-                    pause_row = pause_row.child(action_pill_icon(
-                        format!("stt-pause-{}", (secs * 10.0).round() as i32),
-                        None,
-                        lbl,
-                        active_preset,
-                        false,
-                        palette,
-                        move |_, cx| {
+                    pause_row = pause_row.child(
+                        embossed_chip(
+                            format!("stt-pause-{}", (secs * 10.0).round() as i32),
+                            lbl,
+                            None,
+                            active_preset,
+                            false,
+                            palette,
+                        )
+                        .on_click(move |_, _, cx| {
                             c_p.settings.set_stt_pause_timeout(secs);
                             if c_p.voice_mode() || c_p.is_dictating.load(Ordering::SeqCst) {
                                 c_p.end_voice_session();
                             }
                             cx.refresh_windows();
-                        },
-                    ));
+                        }),
+                    );
                 }
 
                 let mut asr_rows = div().w_full().flex().flex_col().gap(px(8.0));

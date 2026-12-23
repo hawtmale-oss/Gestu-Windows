@@ -15,7 +15,10 @@ use gpui_kit::{
 use crate::icons::{IconName, icon};
 use crate::state::{AppController, SettingsSection};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
-use crate::ui::tokens::{GestuRadius, GestuSpacing};
+use crate::ui::tokens::{
+    EmbossedVariant, GestuRadius, GestuSpacing, embossed_icon_button, recessed_well,
+    style_embossed_surface,
+};
 
 use super::SettingsInputs;
 
@@ -157,81 +160,50 @@ pub fn render_category_rail(
                 })
                 .when(collapsed, |el| el.justify_center())
                 .child(
-                    div()
-                        .id("settings-rail-collapse-toggle")
-                        .cursor_pointer()
-                        .w(px(30.0))
-                        .h(px(30.0))
-                        .rounded(px(GestuRadius::SMALL))
-                        .border_1()
-                        .border_color(line)
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_click(move |_, _, cx| {
-                            let mut g = write_recover(&toggle_slot);
-                            *g = !*g;
-                            drop(g);
-                            cx.refresh_windows();
-                        })
-                        .child(icon(
-                            if collapsed {
-                                IconName::ChevronsRight
-                            } else {
-                                IconName::ChevronsLeft
-                            },
-                            px(15.0),
-                            argb_to_hsla(palette.on_surface_variant),
-                        )),
+                    embossed_icon_button(
+                        "settings-rail-collapse-toggle",
+                        if collapsed {
+                            IconName::ChevronsRight
+                        } else {
+                            IconName::ChevronsLeft
+                        },
+                        30.0,
+                        15.0,
+                        EmbossedVariant::Neutral,
+                        false,
+                        palette,
+                    )
+                    .rounded(px(GestuRadius::SMALL))
+                    .on_click(move |_, _, cx| {
+                        let mut g = write_recover(&toggle_slot);
+                        *g = !*g;
+                        drop(g);
+                        cx.refresh_windows();
+                    }),
                 ),
         )
         // Search input at top of rail (or compact search button when collapsed)
         .child(if collapsed {
-            div()
-                .id("settings-rail-collapsed-search")
-                .cursor_pointer()
-                .w_full()
-                .h(px(38.0))
-                .rounded(px(GestuRadius::CONTROL))
-                .bg(argb_to_hsla(palette.surface_container))
-                .border_1()
-                .border_color(if searching {
-                    argb_alpha(palette.secondary, 0.55)
-                } else {
-                    line
-                })
-                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .aria_label("Search settings")
-                .on_click(move |_, window, cx| {
-                    focus_search.read(cx).focus_handle(cx).focus(window, cx);
-                    cx.refresh_windows();
-                })
-                .child(icon(
-                    IconName::Search,
-                    px(16.0),
-                    argb_to_hsla(if searching {
-                        palette.secondary
-                    } else {
-                        palette.on_surface_variant
-                    }),
-                ))
-                .into_any_element()
+            embossed_icon_button(
+                "settings-rail-collapsed-search",
+                IconName::Search,
+                38.0,
+                16.0,
+                EmbossedVariant::Neutral,
+                searching,
+                palette,
+            )
+            .w_full()
+            .aria_label("Search settings")
+            .on_click(move |_, window, cx| {
+                focus_search.read(cx).focus_handle(cx).focus(window, cx);
+                cx.refresh_windows();
+            })
+            .into_any_element()
         } else {
-            div()
+            recessed_well(palette)
                 .w_full()
-                .rounded(px(GestuRadius::CONTROL))
-                .bg(argb_to_hsla(palette.surface_container))
-                .border_1()
-                .border_color(if searching {
-                    argb_alpha(palette.secondary, 0.55)
-                } else {
-                    line
-                })
+                .when(searching, |d| d.border_color(argb_alpha(palette.secondary, 0.55)))
                 .px(px(8.0))
                 .py(px(2.0))
                 .flex()
@@ -282,10 +254,8 @@ pub fn render_category_rail(
 
                     let mut row = div()
                         .id(SharedString::from(format!("rail-sec-{}", meta.label)))
-                        .cursor_pointer()
                         .w_full()
                         .rounded(px(GestuRadius::CHIP))
-                        .border_1()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -305,21 +275,18 @@ pub fn render_category_rail(
                         row = row.px(px(10.0)).py(px(8.0)).gap(px(10.0));
                     }
 
-                    if is_selected {
-                        // Frost selected state: secondary_container + 1px secondary@55% + on_secondary_container
-                        row = row
-                            .bg(argb_to_hsla(palette.secondary_container))
-                            .border_color(argb_alpha(palette.secondary, 0.55));
-                    } else {
-                        row = row
-                            .border_color(argb_alpha(palette.outline_variant, 0.0))
-                            .hover(|s| {
-                                s.bg(argb_alpha(
-                                    palette.on_background,
-                                    if palette.dark { 0.05 } else { 0.04 },
-                                ))
-                            });
-                    }
+                    // Frosted tactile embossed highlight (Tonal frost rim + top specular) when selected,
+                    // subtle Ghost embossed plate lift on hover when unselected.
+                    row = style_embossed_surface(
+                        row,
+                        if is_selected {
+                            EmbossedVariant::Tonal
+                        } else {
+                            EmbossedVariant::Ghost
+                        },
+                        palette,
+                        false,
+                    );
 
                     row.child(
                         div()
@@ -328,9 +295,13 @@ pub fn render_category_rail(
                             .flex_shrink_0()
                             .rounded(px(GestuRadius::SMALL))
                             .bg(if is_selected {
-                                argb_alpha(palette.secondary, 0.18)
+                                argb_alpha(palette.secondary, 0.22)
                             } else {
                                 argb_alpha(palette.on_background, 0.04)
+                            })
+                            .when(is_selected, |tile| {
+                                tile.border_1()
+                                    .border_color(argb_alpha(palette.secondary, 0.36))
                             })
                             .flex()
                             .items_center()

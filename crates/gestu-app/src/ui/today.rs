@@ -26,7 +26,10 @@ use crate::icons::{IconName, icon};
 use crate::state::{AppController, AppRoute, SettingsSection, UiNotification};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::ui::tokens::{
-    GestuRadius, GestuSemantics, GestuSpacing, accent_rule, card_plate, page_header, row_icon_tile,
+    CalloutTone, EmbossedVariant, GestuRadius, GestuSemantics, GestuSpacing, accent_rule,
+    apply_embossed_rest, callout_box, callout_shell, card_plate, embossed_button,
+    embossed_checkbox, embossed_chip, embossed_icon_button, page_header, recessed_well,
+    row_icon_tile, style_embossed_surface,
 };
 
 // ---------------------------------------------------------------------------
@@ -511,47 +514,37 @@ pub fn render_today_drawer(
                         .items_center()
                         .gap(px(GestuSpacing::XS))
                         .child(
-                            div()
-                                .id("today-drawer-expand")
-                                .cursor_pointer()
-                                .w(px(28.0))
-                                .h(px(28.0))
-                                .rounded(px(GestuRadius::SMALL))
-                                .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(move |_, _, app| {
-                                    ctrl_expand.today_drawer_open.store(false, Ordering::SeqCst);
-                                    *write_recover(&ctrl_expand.active_route) = AppRoute::Today;
-                                    app.refresh_windows();
-                                })
-                                .child(icon(
-                                    IconName::Maximize2,
-                                    px(14.0),
-                                    argb_to_hsla(palette.on_surface_variant),
-                                )),
+                            embossed_icon_button(
+                                "today-drawer-expand",
+                                IconName::Maximize2,
+                                28.0,
+                                14.0,
+                                EmbossedVariant::Ghost,
+                                false,
+                                palette,
+                            )
+                            .rounded(px(GestuRadius::SMALL))
+                            .on_click(move |_, _, app| {
+                                ctrl_expand.today_drawer_open.store(false, Ordering::SeqCst);
+                                *write_recover(&ctrl_expand.active_route) = AppRoute::Today;
+                                app.refresh_windows();
+                            }),
                         )
                         .child(
-                            div()
-                                .id("today-drawer-close")
-                                .cursor_pointer()
-                                .w(px(28.0))
-                                .h(px(28.0))
-                                .rounded(px(GestuRadius::SMALL))
-                                .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(move |_, _, app| {
-                                    ctrl_close.today_drawer_open.store(false, Ordering::SeqCst);
-                                    app.refresh_windows();
-                                })
-                                .child(icon(
-                                    IconName::X,
-                                    px(15.0),
-                                    argb_to_hsla(palette.on_surface_variant),
-                                )),
+                            embossed_icon_button(
+                                "today-drawer-close",
+                                IconName::X,
+                                28.0,
+                                15.0,
+                                EmbossedVariant::Ghost,
+                                false,
+                                palette,
+                            )
+                            .rounded(px(GestuRadius::SMALL))
+                            .on_click(move |_, _, app| {
+                                ctrl_close.today_drawer_open.store(false, Ordering::SeqCst);
+                                app.refresh_windows();
+                            }),
                         ),
                 ),
         )
@@ -608,13 +601,10 @@ fn render_today_body(
         }))
         // Segmented Tab Switcher (Personal Focus | Upcoming)
         .child(
-            div()
+            recessed_well(palette)
                 .w_full()
                 .p(px(4.0))
                 .rounded(px(GestuRadius::CHIP))
-                .bg(argb_to_hsla(palette.surface_container))
-                .border_1()
-                .border_color(hairline(palette))
                 .flex()
                 .flex_row()
                 .gap(px(4.0))
@@ -679,88 +669,78 @@ fn tab_pill(
     on_click: impl Fn(&mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
     let sem = GestuSemantics::for_palette(palette);
-    let bg = if selected {
-        argb_to_hsla(palette.secondary_container)
-    } else {
-        argb_alpha(palette.surface_container, 0.0)
-    };
-    let border = if selected {
-        argb_alpha(palette.secondary, 0.45)
-    } else {
-        argb_alpha(palette.outline_variant, 0.0)
-    };
     let fg = if selected {
         argb_to_hsla(palette.on_secondary_container)
     } else {
         argb_to_hsla(palette.on_surface_variant)
     };
 
-    div()
+    let base = div()
         .id(id)
         .flex_1()
         .min_w_0()
-        .cursor_pointer()
         .px(px(10.0))
         .py(px(7.0))
         .rounded(px(GestuRadius::SMALL))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .hover(move |s| {
-            if selected {
-                s
-            } else {
-                s.bg(argb_alpha(palette.on_background, 0.05))
-            }
-        })
         .flex()
         .flex_row()
         .items_center()
         .justify_center()
         .gap(px(6.0))
-        .on_click(move |_, _, app| on_click(app))
-        .child(
-            div()
-                .truncate()
-                .text_size(px(12.5))
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(fg)
-                .child(label),
-        )
-        .when(badge_count > 0, |el| {
-            let (b_bg, b_fg) = if warn_badge {
-                (
-                    argb_to_hsla(sem.status_warn_container),
-                    argb_to_hsla(sem.on_status_warn_container),
-                )
-            } else if selected {
-                (
-                    argb_alpha(palette.secondary, 0.25),
-                    argb_to_hsla(palette.on_secondary_container),
-                )
+        .on_click(move |_, _, app| on_click(app));
+
+    style_embossed_surface(
+        base,
+        if selected {
+            EmbossedVariant::Tonal
+        } else {
+            EmbossedVariant::Ghost
+        },
+        palette,
+        false,
+    )
+    .child(
+        div()
+            .truncate()
+            .text_size(px(12.5))
+            .font_weight(if selected {
+                FontWeight::SEMIBOLD
             } else {
-                (
-                    argb_to_hsla(palette.surface_container_high),
-                    argb_to_hsla(palette.on_surface_variant),
-                )
-            };
-            el.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(GestuRadius::PILL))
-                    .bg(b_bg)
-                    .font_family("JetBrains Mono")
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(b_fg)
-                    .child(badge_count.to_string()),
+                FontWeight::MEDIUM
+            })
+            .text_color(fg)
+            .child(label),
+    )
+    .when(badge_count > 0, |el| {
+        let (b_bg, b_fg) = if warn_badge {
+            (
+                argb_to_hsla(sem.status_warn_container),
+                argb_to_hsla(sem.on_status_warn_container),
             )
-        })
+        } else if selected {
+            (
+                argb_alpha(palette.secondary, 0.25),
+                argb_to_hsla(palette.on_secondary_container),
+            )
+        } else {
+            (
+                argb_to_hsla(palette.surface_container_high),
+                argb_to_hsla(palette.on_surface_variant),
+            )
+        };
+        el.child(
+            div()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(GestuRadius::PILL))
+                .bg(b_bg)
+                .font_family("JetBrains Mono")
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(b_fg)
+                .child(badge_count.to_string()),
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -778,7 +758,6 @@ fn render_focus_section(
     compact: bool,
     scope: &'static str,
 ) -> impl IntoElement {
-    let sem = GestuSemantics::for_palette(palette);
     let line = hairline(palette);
     let input_entity = FOCUS_INPUT_ENTITY.with(|slot| slot.borrow().clone());
     let current_text = input_entity
@@ -802,16 +781,11 @@ fn render_focus_section(
     let ctrl_clear_done = ctrl.clone();
 
     let input_box = if let Some(ent) = input_entity {
-        div()
+        recessed_well(palette)
             .flex_1()
             .min_w_0()
-            .rounded(px(GestuRadius::CONTROL))
-            .bg(argb_to_hsla(palette.surface_container))
-            .border_1()
-            .border_color(if over_char_limit || view.input_error.is_some() {
-                argb_to_hsla(palette.error)
-            } else {
-                line
+            .when(over_char_limit || view.input_error.is_some(), |d| {
+                d.border_color(argb_to_hsla(palette.error))
             })
             .px(px(10.0))
             .py(px(4.0))
@@ -824,17 +798,13 @@ fn render_focus_section(
             .child(Input::new(&ent).appearance(false).bordered(false))
             .into_any_element()
     } else {
-        div()
+        recessed_well(palette)
             .id(SharedString::from(format!(
                 "today-focus-input-init-{scope}"
             )))
             .flex_1()
             .min_w_0()
             .cursor_text()
-            .rounded(px(GestuRadius::CONTROL))
-            .bg(argb_to_hsla(palette.surface_container))
-            .border_1()
-            .border_color(line)
             .px(px(10.0))
             .py(px(8.0))
             .text_size(px(13.0))
@@ -921,45 +891,20 @@ fn render_focus_section(
                         .gap(px(GestuSpacing::SM))
                         .child(input_box)
                         .child(
-                            div()
-                                .id(SharedString::from(format!("today-focus-add-btn-{scope}")))
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .px(px(12.0))
-                                .py(px(8.0))
-                                .rounded(px(GestuRadius::CONTROL))
-                                .bg(if at_item_cap || over_char_limit {
-                                    argb_to_hsla(sem.disabled_container)
-                                } else {
-                                    argb_to_hsla(palette.primary)
-                                })
-                                .hover(|s| s.opacity(0.90))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if at_item_cap || over_char_limit {
-                                    argb_to_hsla(sem.disabled_content)
-                                } else {
-                                    argb_to_hsla(palette.on_primary)
-                                })
-                                .on_click(move |_, window, app| {
-                                    if !at_item_cap && !over_char_limit {
-                                        submit_focus_item(&ctrl_add, window, app);
-                                    }
-                                })
-                                .child(icon(
-                                    IconName::Plus,
-                                    px(13.0),
-                                    if at_item_cap || over_char_limit {
-                                        argb_to_hsla(sem.disabled_content)
-                                    } else {
-                                        argb_to_hsla(palette.on_primary)
-                                    },
-                                ))
-                                .child("Add"),
+                            embossed_button(
+                                SharedString::from(format!("today-focus-add-btn-{scope}")),
+                                "Add",
+                                Some(IconName::Plus),
+                                EmbossedVariant::Primary,
+                                palette,
+                                at_item_cap || over_char_limit,
+                            )
+                            .flex_shrink_0()
+                            .on_click(move |_, window, app| {
+                                if !at_item_cap && !over_char_limit {
+                                    submit_focus_item(&ctrl_add, window, app);
+                                }
+                            }),
                         ),
                 )
                 .child(
@@ -1034,27 +979,26 @@ fn render_focus_section(
             let total = open_items.len();
             let expanded = view.show_all_focus;
             el.child(
-                div()
-                    .id(SharedString::from(format!("today-focus-show-all-{scope}")))
-                    .cursor_pointer()
-                    .self_start()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(GestuRadius::SMALL))
-                    .hover(|s| s.bg(argb_alpha(palette.primary, 0.10)))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(argb_to_hsla(palette.primary))
-                    .on_click(move |_, _, app| {
-                        let mut st = lock_recover(&today_state());
-                        st.show_all_focus = !st.show_all_focus;
-                        app.refresh_windows();
-                    })
-                    .child(if expanded {
+                embossed_button(
+                    SharedString::from(format!("today-focus-show-all-{scope}")),
+                    if expanded {
                         "Show fewer".to_string()
                     } else {
                         format!("Show all ({total})")
-                    }),
+                    },
+                    None,
+                    EmbossedVariant::Ghost,
+                    palette,
+                    false,
+                )
+                .h(px(28.0))
+                .px(px(10.0))
+                .self_start()
+                .on_click(move |_, _, app| {
+                    let mut st = lock_recover(&today_state());
+                    st.show_all_focus = !st.show_all_focus;
+                    app.refresh_windows();
+                }),
             )
         })
         // Plan my focus primary CTA (strictly PrefillDraft — NEVER auto-sends!)
@@ -1068,35 +1012,24 @@ fn render_focus_section(
                     .flex_col()
                     .gap(px(6.0))
                     .child(
-                        div()
-                            .id(SharedString::from(format!("today-plan-focus-btn-{scope}")))
-                            .cursor_pointer()
-                            .self_start()
-                            .px(px(14.0))
-                            .py(px(8.0))
-                            .rounded(px(GestuRadius::PILL))
-                            .bg(argb_to_hsla(palette.primary))
-                            .hover(|s| s.opacity(0.90))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(argb_to_hsla(palette.on_primary))
-                            .on_click(move |_, _, app| {
-                                ctrl_plan.today_drawer_open.store(false, Ordering::SeqCst);
-                                let _ = ctrl_plan
-                                    .ui_tx
-                                    .send(UiNotification::PrefillDraft(draft.clone()));
-                                app.refresh_windows();
-                            })
-                            .child(icon(
-                                IconName::Sparkles,
-                                px(14.0),
-                                argb_to_hsla(palette.on_primary),
-                            ))
-                            .child("Plan my focus"),
+                        embossed_button(
+                            SharedString::from(format!("today-plan-focus-btn-{scope}")),
+                            "Plan my focus",
+                            Some(IconName::Sparkles),
+                            EmbossedVariant::Primary,
+                            palette,
+                            false,
+                        )
+                        .self_start()
+                        .rounded(px(GestuRadius::PILL))
+                        .px(px(15.0))
+                        .on_click(move |_, _, app| {
+                            ctrl_plan.today_drawer_open.store(false, Ordering::SeqCst);
+                            let _ = ctrl_plan
+                                .ui_tx
+                                .send(UiNotification::PrefillDraft(draft.clone()));
+                            app.refresh_windows();
+                        }),
                     )
                     .child(
                         div()
@@ -1160,21 +1093,22 @@ fn render_focus_section(
                         )
                         .when(expanded, |hdr| {
                             hdr.child(
-                                div()
-                                    .id(SharedString::from(format!("today-clear-done-{scope}")))
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(GestuRadius::SNUG))
-                                    .hover(|s| s.bg(argb_alpha(palette.error, 0.12)))
-                                    .text_size(px(11.0))
-                                    .text_color(argb_to_hsla(palette.on_surface_variant))
-                                    .on_click(move |_, _, app| {
-                                        let store = DailyFocusStore::new(ctrl_clear_done.settings.clone());
-                                        store.clear_completed();
-                                        app.refresh_windows();
-                                    })
-                                    .child("Clear completed"),
+                                embossed_button(
+                                    SharedString::from(format!("today-clear-done-{scope}")),
+                                    "Clear completed",
+                                    None,
+                                    EmbossedVariant::Ghost,
+                                    palette,
+                                    false,
+                                )
+                                .h(px(26.0))
+                                .px(px(9.0))
+                                .text_size(px(11.0))
+                                .on_click(move |_, _, app| {
+                                    let store = DailyFocusStore::new(ctrl_clear_done.settings.clone());
+                                    store.clear_completed();
+                                    app.refresh_windows();
+                                }),
                             )
                         }),
                 );
@@ -1203,7 +1137,6 @@ fn render_focus_row(
     palette: &GestuPalette,
     scope: &'static str,
 ) -> impl IntoElement {
-    let line = hairline(palette);
     let item_id_toggle = item.id.clone();
     let item_id_ask = item.id.clone();
     let item_id_del = item.id.clone();
@@ -1211,17 +1144,13 @@ fn render_focus_row(
     let ctrl_del = ctrl.clone();
     let completed = item.completed;
 
-    div()
+    card_plate(palette)
         .w_full()
-        .px(px(10.0))
-        .py(px(8.0))
+        .px(px(11.0))
+        .py(px(9.0))
         .rounded(px(GestuRadius::CHIP))
-        .bg(argb_to_hsla(palette.surface_container))
-        .border_1()
-        .border_color(if confirming_delete {
-            argb_alpha(palette.error, 0.55)
-        } else {
-            line
+        .when(confirming_delete, |d| {
+            d.border_color(argb_alpha(palette.error, 0.60))
         })
         .flex()
         .flex_row()
@@ -1256,31 +1185,12 @@ fn render_focus_row(
                     }
                     app.refresh_windows();
                 })
-                .child(
-                    div()
-                        .mt(px(2.0))
-                        .w(px(18.0))
-                        .h(px(18.0))
-                        .flex_shrink_0()
-                        .rounded(px(5.0))
-                        .border_1()
-                        .border_color(if completed {
-                            argb_to_hsla(palette.primary)
-                        } else {
-                            argb_to_hsla(palette.outline)
-                        })
-                        .when(completed, |d| d.bg(argb_to_hsla(palette.primary)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(completed, |d| {
-                            d.child(icon(
-                                IconName::Check,
-                                px(12.0),
-                                argb_to_hsla(palette.on_primary),
-                            ))
-                        }),
-                )
+                .child(div().mt(px(1.0)).child(embossed_checkbox(
+                    SharedString::from(format!("focus-chk-{scope}-{}", item.id)),
+                    completed,
+                    20.0,
+                    palette,
+                )))
                 .child(
                     div()
                         .flex_1()
@@ -1305,73 +1215,60 @@ fn render_focus_row(
                 .items_center()
                 .gap(px(4.0))
                 .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "focus-del-yes-{scope}-{}",
-                            item.id
-                        )))
-                        .cursor_pointer()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(GestuRadius::SNUG))
-                        .bg(argb_to_hsla(palette.error))
-                        .hover(|s| s.opacity(0.9))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_error))
-                        .on_click(move |_, _, app| {
-                            let store = DailyFocusStore::new(ctrl_del.settings.clone());
-                            store.remove(&item_id_del);
-                            lock_recover(&today_state()).confirm_delete_id = None;
-                            app.refresh_windows();
-                        })
-                        .child("Delete?"),
+                    embossed_button(
+                        SharedString::from(format!("focus-del-yes-{scope}-{}", item.id)),
+                        "Delete?",
+                        None,
+                        EmbossedVariant::Danger,
+                        palette,
+                        false,
+                    )
+                    .h(px(26.0))
+                    .px(px(9.0))
+                    .rounded(px(GestuRadius::SNUG))
+                    .text_size(px(11.0))
+                    .on_click(move |_, _, app| {
+                        let store = DailyFocusStore::new(ctrl_del.settings.clone());
+                        store.remove(&item_id_del);
+                        lock_recover(&today_state()).confirm_delete_id = None;
+                        app.refresh_windows();
+                    }),
                 )
                 .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "focus-del-no-{scope}-{}",
-                            item.id
-                        )))
-                        .cursor_pointer()
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .rounded(px(GestuRadius::SNUG))
-                        .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
-                        .text_size(px(11.0))
-                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .on_click(move |_, _, app| {
-                            lock_recover(&today_state()).confirm_delete_id = None;
-                            app.refresh_windows();
-                        })
-                        .child("Cancel"),
+                    embossed_button(
+                        SharedString::from(format!("focus-del-no-{scope}-{}", item.id)),
+                        "Cancel",
+                        None,
+                        EmbossedVariant::Neutral,
+                        palette,
+                        false,
+                    )
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(px(GestuRadius::SNUG))
+                    .text_size(px(11.0))
+                    .on_click(move |_, _, app| {
+                        lock_recover(&today_state()).confirm_delete_id = None;
+                        app.refresh_windows();
+                    }),
                 )
                 .into_any_element()
         } else {
-            div()
-                .id(SharedString::from(format!(
-                    "focus-del-ask-{scope}-{}",
-                    item.id
-                )))
-                .cursor_pointer()
-                .flex_shrink_0()
-                .w(px(26.0))
-                .h(px(26.0))
-                .rounded(px(GestuRadius::SNUG))
-                .hover(|s| s.bg(argb_alpha(palette.error, 0.14)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(move |_, _, app| {
-                    lock_recover(&today_state()).confirm_delete_id = Some(item_id_ask.clone());
-                    app.refresh_windows();
-                })
-                .child(icon(
-                    IconName::Trash,
-                    px(13.5),
-                    argb_to_hsla(palette.on_surface_variant),
-                ))
-                .into_any_element()
+            embossed_icon_button(
+                SharedString::from(format!("focus-del-ask-{scope}-{}", item.id)),
+                IconName::Trash,
+                26.0,
+                13.5,
+                EmbossedVariant::Ghost,
+                false,
+                palette,
+            )
+            .rounded(px(GestuRadius::SNUG))
+            .on_click(move |_, _, app| {
+                lock_recover(&today_state()).confirm_delete_id = Some(item_id_ask.clone());
+                app.refresh_windows();
+            })
+            .into_any_element()
         })
 }
 
@@ -1399,33 +1296,13 @@ fn render_upcoming_section(
         .gap(px(GestuSpacing::MD))
         // Paused scheduler banner
         .when(!upcoming.scheduling_enabled, |el| {
-            el.child(
-                div()
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(px(GestuRadius::CHIP))
-                    .bg(argb_to_hsla(sem.status_warn_container))
-                    .border_1()
-                    .border_color(argb_alpha(sem.status_warn, 0.45))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(icon(
-                        IconName::Pause,
-                        px(14.0),
-                        argb_to_hsla(sem.on_status_warn_container),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(12.0))
-                            .line_height(px(17.0))
-                            .text_color(argb_to_hsla(sem.on_status_warn_container))
-                            .child("Background scheduling is currently paused in Agent settings."),
-                    ),
-            )
+            el.child(callout_box(
+                CalloutTone::Warning,
+                Some(IconName::Pause),
+                None,
+                "Background scheduling is currently paused in Agent settings.",
+                palette,
+            ))
         })
         // Summary Chips (Pending, Due now, Overdue, Open commitments)
         .child(
@@ -1435,56 +1312,26 @@ fn render_upcoming_section(
                 .flex_row()
                 .flex_wrap()
                 .gap(px(GestuSpacing::SM))
-                .child(summary_chip(
-                    "Pending",
-                    upcoming.pending_tasks,
-                    palette.surface_container,
-                    palette.on_background,
-                    palette,
-                ))
+                .child(summary_chip("Pending", upcoming.pending_tasks, None, false, palette))
                 .child(summary_chip(
                     "Due now",
                     upcoming.due_now_count,
-                    if upcoming.due_now_count > 0 {
-                        sem.status_info_container
-                    } else {
-                        palette.surface_container
-                    },
-                    if upcoming.due_now_count > 0 {
-                        sem.on_status_info_container
-                    } else {
-                        palette.on_background
-                    },
+                    (upcoming.due_now_count > 0).then_some(CalloutTone::Info),
+                    false,
                     palette,
                 ))
                 .child(summary_chip(
                     "Overdue",
                     upcoming.overdue_count,
-                    if upcoming.overdue_count > 0 {
-                        sem.status_warn_container
-                    } else {
-                        palette.surface_container
-                    },
-                    if upcoming.overdue_count > 0 {
-                        sem.on_status_warn_container
-                    } else {
-                        palette.on_background
-                    },
+                    (upcoming.overdue_count > 0).then_some(CalloutTone::Warning),
+                    false,
                     palette,
                 ))
                 .child(summary_chip(
                     "Open commitments",
                     upcoming.open_commitments,
-                    if upcoming.open_commitments > 0 {
-                        palette.secondary_container
-                    } else {
-                        palette.surface_container
-                    },
-                    if upcoming.open_commitments > 0 {
-                        palette.on_secondary_container
-                    } else {
-                        palette.on_background
-                    },
+                    None,
+                    upcoming.open_commitments > 0,
                     palette,
                 )),
         )
@@ -1542,14 +1389,11 @@ fn render_upcoming_section(
                         format!("Autonomous · {scope} · {shell} · See Tools for limits")
                     };
                     group_col = group_col.child(
-                        div()
+                        card_plate(palette)
                             .w_full()
                             .px(px(12.0))
-                            .py(px(9.0))
+                            .py(px(10.0))
                             .rounded(px(GestuRadius::CHIP))
-                            .bg(argb_to_hsla(palette.surface_container))
-                            .border_1()
-                            .border_color(line)
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
@@ -1634,48 +1478,38 @@ fn render_upcoming_section(
                 .items_center()
                 .gap(px(GestuSpacing::SM))
                 .child(
-                    div()
-                        .id(SharedString::from(format!("today-manage-auto-{scope}")))
-                        .cursor_pointer()
-                        .px(px(11.0))
-                        .py(px(6.0))
-                        .rounded(px(GestuRadius::SMALL))
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .border_1()
-                        .border_color(line)
-                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(argb_to_hsla(palette.primary))
-                        .on_click(move |_, _, app| {
-                            ctrl_manage.today_drawer_open.store(false, Ordering::SeqCst);
-                            *write_recover(&ctrl_manage.active_settings_section) =
-                                SettingsSection::Agent;
-                            *write_recover(&ctrl_manage.active_route) = AppRoute::Settings;
-                            app.refresh_windows();
-                        })
-                        .child("Manage automations →"),
+                    embossed_button(
+                        SharedString::from(format!("today-manage-auto-{scope}")),
+                        "Manage automations →",
+                        None,
+                        EmbossedVariant::Neutral,
+                        palette,
+                        false,
+                    )
+                    .h(px(30.0))
+                    .on_click(move |_, _, app| {
+                        ctrl_manage.today_drawer_open.store(false, Ordering::SeqCst);
+                        *write_recover(&ctrl_manage.active_settings_section) =
+                            SettingsSection::Agent;
+                        *write_recover(&ctrl_manage.active_route) = AppRoute::Settings;
+                        app.refresh_windows();
+                    }),
                 )
                 .child(
-                    div()
-                        .id(SharedString::from(format!("today-open-activity-{scope}")))
-                        .cursor_pointer()
-                        .px(px(11.0))
-                        .py(px(6.0))
-                        .rounded(px(GestuRadius::SMALL))
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .border_1()
-                        .border_color(line)
-                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(argb_to_hsla(palette.secondary))
-                        .on_click(move |_, _, app| {
-                            ctrl_activity.today_drawer_open.store(false, Ordering::SeqCst);
-                            *write_recover(&ctrl_activity.active_route) = AppRoute::Ledger;
-                            app.refresh_windows();
-                        })
-                        .child("Open Activity →"),
+                    embossed_button(
+                        SharedString::from(format!("today-open-activity-{scope}")),
+                        "Open Activity →",
+                        None,
+                        EmbossedVariant::Tonal,
+                        palette,
+                        false,
+                    )
+                    .h(px(30.0))
+                    .on_click(move |_, _, app| {
+                        ctrl_activity.today_drawer_open.store(false, Ordering::SeqCst);
+                        *write_recover(&ctrl_activity.active_route) = AppRoute::Ledger;
+                        app.refresh_windows();
+                    }),
                 ),
         )
 }
@@ -1683,17 +1517,40 @@ fn render_upcoming_section(
 fn summary_chip(
     label: &'static str,
     count: usize,
-    bg_argb: u32,
-    fg_argb: u32,
+    tone: Option<CalloutTone>,
+    tonal: bool,
     palette: &GestuPalette,
 ) -> impl IntoElement {
-    div()
+    let sem = GestuSemantics::for_palette(palette);
+    let (shell, fg) = if let Some(t) = tone {
+        let fg_col = match t {
+            CalloutTone::Info => argb_to_hsla(sem.on_status_info_container),
+            CalloutTone::Warning => argb_to_hsla(sem.on_status_warn_container),
+            CalloutTone::Success => argb_to_hsla(sem.on_status_ok_container),
+            CalloutTone::Error => argb_to_hsla(palette.on_error_container),
+            CalloutTone::Accent => argb_to_hsla(palette.on_primary_container),
+        };
+        (callout_shell(t, palette), fg_col)
+    } else if tonal {
+        (
+            apply_embossed_rest(
+                div().rounded(px(GestuRadius::CHIP)),
+                EmbossedVariant::Tonal,
+                palette,
+                false,
+            ),
+            argb_to_hsla(palette.on_secondary_container),
+        )
+    } else {
+        (
+            recessed_well(palette).rounded(px(GestuRadius::CHIP)),
+            argb_to_hsla(palette.on_background),
+        )
+    };
+
+    shell
         .px(px(10.0))
         .py(px(6.0))
-        .rounded(px(GestuRadius::CHIP))
-        .bg(argb_to_hsla(bg_argb))
-        .border_1()
-        .border_color(hairline(palette))
         .flex()
         .flex_row()
         .items_center()
@@ -1703,13 +1560,13 @@ fn summary_chip(
                 .font_family("JetBrains Mono")
                 .text_size(px(12.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(argb_to_hsla(fg_argb))
+                .text_color(fg)
                 .child(count.to_string()),
         )
         .child(
             div()
                 .text_size(px(11.5))
-                .text_color(argb_to_hsla(fg_argb))
+                .text_color(fg)
                 .child(label),
         )
 }
@@ -1725,7 +1582,6 @@ fn render_everyday_drafts(
     compact: bool,
     scope: &'static str,
 ) -> impl IntoElement {
-    let line = hairline(palette);
     let visible_starters = if view.expanded_quickstarts {
         TODAY_QUICK_STARTS
     } else {
@@ -1742,65 +1598,27 @@ fn render_everyday_drafts(
             let is_selected = view.preview_quickstart_id == Some(starter.id);
             let sid = starter.id;
             row = row.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "today-qs-{scope}-{}",
-                        starter.id
-                    )))
-                    .flex_1()
-                    .min_w_0()
-                    .cursor_pointer()
-                    .px(px(11.0))
-                    .py(px(10.0))
-                    .rounded(px(GestuRadius::CHIP))
-                    .bg(if is_selected {
-                        argb_to_hsla(palette.secondary_container)
+                embossed_chip(
+                    SharedString::from(format!("today-qs-{scope}-{}", starter.id)),
+                    starter.title,
+                    Some(starter.icon),
+                    is_selected,
+                    false,
+                    palette,
+                )
+                .flex_1()
+                .min_w_0()
+                .h(px(36.0))
+                .justify_start()
+                .on_click(move |_, _, app| {
+                    let mut st = lock_recover(&today_state());
+                    if st.preview_quickstart_id == Some(sid) {
+                        st.preview_quickstart_id = None;
                     } else {
-                        argb_to_hsla(palette.surface_container)
-                    })
-                    .border_1()
-                    .border_color(if is_selected {
-                        argb_alpha(palette.secondary, 0.55)
-                    } else {
-                        line
-                    })
-                    .hover(|s| s.opacity(0.92))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .on_click(move |_, _, app| {
-                        let mut st = lock_recover(&today_state());
-                        if st.preview_quickstart_id == Some(sid) {
-                            st.preview_quickstart_id = None;
-                        } else {
-                            st.preview_quickstart_id = Some(sid);
-                        }
-                        app.refresh_windows();
-                    })
-                    .child(icon(
-                        starter.icon,
-                        px(14.5),
-                        if is_selected {
-                            argb_to_hsla(palette.on_secondary_container)
-                        } else {
-                            argb_to_hsla(palette.primary)
-                        },
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_selected {
-                                argb_to_hsla(palette.on_secondary_container)
-                            } else {
-                                argb_to_hsla(palette.on_background)
-                            })
-                            .child(starter.title),
-                    ),
+                        st.preview_quickstart_id = Some(sid);
+                    }
+                    app.refresh_windows();
+                }),
             );
         }
         grid = grid.child(row);
@@ -1847,26 +1665,26 @@ fn render_everyday_drafts(
                         ),
                 )
                 .child(
-                    div()
-                        .id(SharedString::from(format!("today-qs-toggle-{scope}")))
-                        .cursor_pointer()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(GestuRadius::SMALL))
-                        .hover(|s| s.bg(argb_alpha(palette.primary, 0.10)))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(argb_to_hsla(palette.primary))
-                        .on_click(move |_, _, app| {
-                            let mut st = lock_recover(&today_state());
-                            st.expanded_quickstarts = !st.expanded_quickstarts;
-                            app.refresh_windows();
-                        })
-                        .child(if view.expanded_quickstarts {
+                    embossed_button(
+                        SharedString::from(format!("today-qs-toggle-{scope}")),
+                        if view.expanded_quickstarts {
                             "Show less".to_string()
                         } else {
                             format!("Show all {}", TODAY_QUICK_STARTS.len())
-                        }),
+                        },
+                        None,
+                        EmbossedVariant::Ghost,
+                        palette,
+                        false,
+                    )
+                    .h(px(26.0))
+                    .px(px(9.0))
+                    .text_size(px(11.5))
+                    .on_click(move |_, _, app| {
+                        let mut st = lock_recover(&today_state());
+                        st.expanded_quickstarts = !st.expanded_quickstarts;
+                        app.refresh_windows();
+                    }),
                 ),
         )
         .child(grid)
@@ -1875,13 +1693,11 @@ fn render_everyday_drafts(
             let ctrl_draft = ctrl.clone();
             let prompt_owned = starter.prompt.to_string();
             el.child(
-                div()
+                recessed_well(palette)
                     .w_full()
                     .p(px(12.0))
                     .rounded(px(GestuRadius::CHIP))
-                    .bg(argb_to_hsla(palette.surface_container))
-                    .border_1()
-                    .border_color(argb_alpha(palette.secondary, 0.40))
+                    .border_color(argb_alpha(palette.secondary, 0.45))
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -1899,27 +1715,20 @@ fn render_everyday_drafts(
                                     .child(starter.title),
                             )
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("today-qs-dismiss-{scope}")))
-                                    .cursor_pointer()
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(GestuRadius::SNUG))
-                                    .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(move |_, _, app| {
-                                        lock_recover(&today_state()
-                                            )
-                                            .preview_quickstart_id = None;
-                                        app.refresh_windows();
-                                    })
-                                    .child(icon(
-                                        IconName::X,
-                                        px(12.5),
-                                        argb_to_hsla(palette.on_surface_variant),
-                                    )),
+                                embossed_icon_button(
+                                    SharedString::from(format!("today-qs-dismiss-{scope}")),
+                                    IconName::X,
+                                    24.0,
+                                    12.5,
+                                    EmbossedVariant::Ghost,
+                                    false,
+                                    palette,
+                                )
+                                .rounded(px(GestuRadius::SNUG))
+                                .on_click(move |_, _, app| {
+                                    lock_recover(&today_state()).preview_quickstart_id = None;
+                                    app.refresh_windows();
+                                }),
                             ),
                     )
                     .child(
@@ -1942,39 +1751,26 @@ fn render_everyday_drafts(
                             .items_center()
                             .gap(px(GestuSpacing::SM))
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("today-qs-apply-{scope}")))
-                                    .cursor_pointer()
-                                    .px(px(13.0))
-                                    .py(px(7.0))
-                                    .rounded(px(GestuRadius::PILL))
-                                    .bg(argb_to_hsla(palette.primary))
-                                    .hover(|s| s.opacity(0.90))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(argb_to_hsla(palette.on_primary))
-                                    .on_click(move |_, _, app| {
-                                        lock_recover(&today_state()
-                                            )
-                                            .preview_quickstart_id = None;
-                                        ctrl_draft
-                                            .today_drawer_open
-                                            .store(false, Ordering::SeqCst);
-                                        let _ = ctrl_draft
-                                            .ui_tx
-                                            .send(UiNotification::PrefillDraft(prompt_owned.clone()));
-                                        app.refresh_windows();
-                                    })
-                                    .child(icon(
-                                        IconName::Send,
-                                        px(12.5),
-                                        argb_to_hsla(palette.on_primary),
-                                    ))
-                                    .child("Add to draft"),
+                                embossed_button(
+                                    SharedString::from(format!("today-qs-apply-{scope}")),
+                                    "Add to draft",
+                                    Some(IconName::Send),
+                                    EmbossedVariant::Primary,
+                                    palette,
+                                    false,
+                                )
+                                .h(px(32.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .on_click(move |_, _, app| {
+                                    lock_recover(&today_state()).preview_quickstart_id = None;
+                                    ctrl_draft
+                                        .today_drawer_open
+                                        .store(false, Ordering::SeqCst);
+                                    let _ = ctrl_draft
+                                        .ui_tx
+                                        .send(UiNotification::PrefillDraft(prompt_owned.clone()));
+                                    app.refresh_windows();
+                                }),
                             ),
                     ),
             )

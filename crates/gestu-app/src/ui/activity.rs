@@ -15,7 +15,9 @@ use crate::icons::{IconName, icon};
 use crate::state::AppController;
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::ui::tokens::{
-    GestuRadius, GestuSemantics, GestuSpacing, card_plate, page_header, row_icon_tile,
+    CalloutTone, EmbossedVariant, GestuRadius, GestuSemantics, GestuSpacing, callout_box,
+    card_plate, embossed_button, hero_card_plate, page_header, recessed_well, row_icon_tile,
+    style_embossed_surface,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,14 +267,28 @@ pub fn render_activity(
                             "Background runs, heartbeat checks, open commitments & world action receipts",
                             palette,
                         ))
-                        .when(overdue > 0, |el| el.child(div().text_color(argb_to_hsla(palette.error))
-                            .child(format!("{overdue} overdue • Review upcoming jobs in Today"))))
+                        .when(overdue > 0, |el| {
+                            el.child(callout_box(
+                                CalloutTone::Error,
+                                Some(IconName::TriangleAlert),
+                                None,
+                                format!("{overdue} overdue • Review upcoming jobs in Today"),
+                                palette,
+                            ))
+                        })
                         .when(!incidents.is_empty(), |el| {
-                            let counts = incidents.iter().map(|(category, n)| format!("{category} ×{n}"))
-                                .collect::<Vec<_>>().join("   ·   ");
-                            el.child(div().text_size(px(13.)).line_height(px(19.))
-                                .text_color(argb_to_hsla(palette.on_background))
-                                .child(format!("Recorded failures   {counts}")))
+                            let counts = incidents
+                                .iter()
+                                .map(|(category, n)| format!("{category} ×{n}"))
+                                .collect::<Vec<_>>()
+                                .join("   ·   ");
+                            el.child(callout_box(
+                                CalloutTone::Warning,
+                                Some(IconName::CircleAlert),
+                                Some("Recorded failures"),
+                                counts,
+                                palette,
+                            ))
                         })
                         // Filter Chips Row
                         .child(
@@ -291,26 +307,11 @@ pub fn render_activity(
                                         ActivityFilter::Heartbeat => heartbeat_count,
                                         ActivityFilter::Failed => failed_runs,
                                     };
-                                    div()
+                                    let chip_base = div()
                                         .id(SharedString::from(format!("activity-filter-{f:?}")))
-                                        .cursor_pointer()
                                         .h(px(34.0))
                                         .px(px(12.0))
                                         .rounded(px(GestuRadius::PILL))
-                                        .border_1()
-                                        .border_color(if active {
-                                            argb_alpha(palette.secondary, 0.55)
-                                        } else {
-                                            argb_to_hsla(palette.outline_variant)
-                                        })
-                                        .bg(if active {
-                                            argb_to_hsla(palette.secondary_container)
-                                        } else {
-                                            argb_to_hsla(palette.surface_container)
-                                        })
-                                        .hover(|s| {
-                                            s.bg(argb_to_hsla(palette.surface_container_high))
-                                        })
                                         .flex()
                                         .flex_row()
                                         .items_center()
@@ -318,65 +319,70 @@ pub fn render_activity(
                                         .on_click(move |_, _, cx| {
                                             set_filter(f);
                                             cx.refresh_windows();
-                                        })
-                                        .child(icon(
-                                            f.icon(),
-                                            px(13.5),
-                                            argb_to_hsla(if active {
+                                        });
+                                    style_embossed_surface(
+                                        chip_base,
+                                        if active {
+                                            EmbossedVariant::Tonal
+                                        } else {
+                                            EmbossedVariant::Neutral
+                                        },
+                                        palette,
+                                        false,
+                                    )
+                                    .child(icon(
+                                        f.icon(),
+                                        px(13.5),
+                                        argb_to_hsla(if active {
+                                            palette.on_secondary_container
+                                        } else if f == ActivityFilter::Failed && failed_runs > 0 {
+                                            palette.error
+                                        } else {
+                                            palette.on_surface_variant
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .text_size(px(12.5))
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(argb_to_hsla(if active {
                                                 palette.on_secondary_container
-                                            } else if f == ActivityFilter::Failed && failed_runs > 0
-                                            {
-                                                palette.error
+                                            } else {
+                                                palette.on_background
+                                            }))
+                                            .child(f.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(GestuRadius::PILL))
+                                            .bg(if active {
+                                                argb_alpha(palette.secondary, 0.22)
+                                            } else {
+                                                argb_to_hsla(palette.surface_container_high)
+                                            })
+                                            .font_family("JetBrains Mono")
+                                            .text_size(px(10.5))
+                                            .text_color(argb_to_hsla(if active {
+                                                palette.on_secondary_container
                                             } else {
                                                 palette.on_surface_variant
-                                            }),
-                                        ))
-                                        .child(
-                                            div()
-                                                .whitespace_nowrap()
-                                                .text_size(px(12.5))
-                                                .font_weight(if active {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(argb_to_hsla(if active {
-                                                    palette.on_secondary_container
-                                                } else {
-                                                    palette.on_background
-                                                }))
-                                                .child(f.label()),
-                                        )
-                                        .child(
-                                            div()
-                                                .px(px(6.0))
-                                                .py(px(1.0))
-                                                .rounded(px(GestuRadius::PILL))
-                                                .bg(if active {
-                                                    argb_alpha(palette.secondary, 0.22)
-                                                } else {
-                                                    argb_to_hsla(palette.surface_container_high)
-                                                })
-                                                .font_family("JetBrains Mono")
-                                                .text_size(px(10.5))
-                                                .text_color(argb_to_hsla(if active {
-                                                    palette.on_secondary_container
-                                                } else {
-                                                    palette.on_surface_variant
-                                                }))
-                                                .child(count.to_string()),
-                                        )
+                                            }))
+                                            .child(count.to_string()),
+                                    )
                                 })),
                         )
                         // While You Were Away Summary Card
                         .child(
-                            div()
+                            hero_card_plate(palette)
                                 .w_full()
                                 .p(px(GestuSpacing::LG))
-                                .rounded(px(GestuRadius::CARD))
-                                .border_1()
-                                .border_color(argb_alpha(palette.primary, 0.35))
-                                .bg(argb_alpha(palette.primary, if palette.dark { 0.08 } else { 0.06 }))
                                 .flex()
                                 .flex_row()
                                 .items_start()
@@ -575,20 +581,16 @@ pub fn render_activity(
                                             format!("{head}…")
                                         }
                                     };
-                                    div()
+                                    recessed_well(palette)
                                         .id(SharedString::from(format!("run-row-{}", r.id)))
                                         .cursor_pointer()
                                         .w_full()
                                         .min_w_0()
                                         .p(px(12.0))
                                         .rounded(px(GestuRadius::CHIP))
-                                        .border_1()
-                                        .border_color(if is_expanded {
-                                            argb_alpha(palette.secondary, 0.50)
-                                        } else {
-                                            line
+                                        .when(is_expanded, |d| {
+                                            d.border_color(argb_alpha(palette.secondary, 0.55))
                                         })
-                                        .bg(argb_to_hsla(palette.surface_container))
                                         .hover(|s| {
                                             s.bg(argb_to_hsla(palette.surface_container_high))
                                         })
@@ -681,14 +683,30 @@ pub fn render_activity(
                                         .when_some(review, |el, task| {
                                             let controller = ctrl.clone();
                                             el.child(div().text_size(px(13.)).child(format!("Review current instructions before restarting. Prior actions may already have run. {}", task.prompt)))
-                                                .child(div().id(SharedString::from(format!("retry-{}", r.id)))
-                                                .text_color(argb_to_hsla(palette.primary)).py(px(8.)).cursor_pointer()
-                                                .child(if ctrl.settings.is_scheduling_enabled() { "Retry once from the beginning" } else { "Queue one retry for when scheduling resumes" })
-                                                .on_click(move |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                    controller.task_store.retry_reviewed(&task, Utc::now().timestamp_millis());
-                                                    cx.refresh_windows();
-                                                }))
+                                                .child(
+                                                    embossed_button(
+                                                        SharedString::from(format!("retry-{}", r.id)),
+                                                        if ctrl.settings.is_scheduling_enabled() {
+                                                            "Retry once from the beginning"
+                                                        } else {
+                                                            "Queue one retry for when scheduling resumes"
+                                                        },
+                                                        Some(IconName::RotateCcw),
+                                                        EmbossedVariant::Primary,
+                                                        palette,
+                                                        false,
+                                                    )
+                                                    .h(px(30.0))
+                                                    .self_start()
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        controller.task_store.retry_reviewed(
+                                                            &task,
+                                                            Utc::now().timestamp_millis(),
+                                                        );
+                                                        cx.refresh_windows();
+                                                    }),
+                                                )
                                         })
                                         .when(!preview_text.is_empty(), |el| {
                                             el.child(
@@ -836,14 +854,10 @@ pub fn render_activity(
                                         let detail = entry.error.unwrap_or_else(|| {
                                             "Heartbeat check completed cleanly".into()
                                         });
-                                        div()
+                                        recessed_well(palette)
                                             .w_full()
                                             .px(px(12.0))
                                             .py(px(8.0))
-                                            .rounded(px(GestuRadius::CONTROL))
-                                            .border_1()
-                                            .border_color(line)
-                                            .bg(argb_to_hsla(palette.surface_container))
                                             .flex()
                                             .flex_row()
                                             .items_center()
@@ -933,7 +947,7 @@ pub fn render_activity(
                                     let ctrl_d = ctrl.clone();
                                     let ctrl_c = ctrl.clone();
                                     let is_open = c.status == CommitmentStatus::Open;
-                                    div()
+                                    recessed_well(palette)
                                         .w_full()
                                         .min_w_0()
                                         .flex()
@@ -943,9 +957,6 @@ pub fn render_activity(
                                         .gap(px(12.0))
                                         .p(px(12.0))
                                         .rounded(px(GestuRadius::CHIP))
-                                        .border_1()
-                                        .border_color(line)
-                                        .bg(argb_to_hsla(palette.surface_container))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -980,68 +991,50 @@ pub fn render_activity(
                                                     .flex_row()
                                                     .gap(px(6.0))
                                                     .child(
-                                                        div()
-                                                            .id(SharedString::from(format!(
+                                                        embossed_button(
+                                                            SharedString::from(format!(
                                                                 "cdone-{}",
                                                                 c.id
-                                                            )))
-                                                            .cursor_pointer()
-                                                            .px(px(11.0))
-                                                            .py(px(5.0))
-                                                            .rounded(px(GestuRadius::SMALL))
-                                                            .bg(argb_to_hsla(
-                                                                palette.primary_container,
-                                                            ))
-                                                            .flex()
-                                                            .flex_row()
-                                                            .items_center()
-                                                            .gap(px(4.0))
-                                                            .text_size(px(12.0))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(argb_to_hsla(
-                                                                palette.on_primary_container,
-                                                            ))
-                                                            .on_click(move |_, _, cx| {
-                                                                ctrl_d
-                                                                    .commitment_store
-                                                                    .mark_done(&cid_done);
-                                                                cx.refresh_windows();
-                                                            })
-                                                            .child(icon(
-                                                                IconName::Check,
-                                                                px(12.5),
-                                                                argb_to_hsla(
-                                                                    palette.on_primary_container,
-                                                                ),
-                                                            ))
-                                                            .child("Done"),
+                                                            )),
+                                                            "Done",
+                                                            Some(IconName::Check),
+                                                            EmbossedVariant::Primary,
+                                                            palette,
+                                                            false,
+                                                        )
+                                                        .h(px(28.0))
+                                                        .px(px(11.0))
+                                                        .rounded(px(GestuRadius::SMALL))
+                                                        .text_size(px(12.0))
+                                                        .on_click(move |_, _, cx| {
+                                                            ctrl_d
+                                                                .commitment_store
+                                                                .mark_done(&cid_done);
+                                                            cx.refresh_windows();
+                                                        }),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .id(SharedString::from(format!(
+                                                        embossed_button(
+                                                            SharedString::from(format!(
                                                                 "ccancel-{}",
                                                                 c.id
-                                                            )))
-                                                            .cursor_pointer()
-                                                            .px(px(10.0))
-                                                            .py(px(5.0))
-                                                            .rounded(px(GestuRadius::SMALL))
-                                                            .bg(argb_to_hsla(
-                                                                palette.surface_container_high,
-                                                            ))
-                                                            .border_1()
-                                                            .border_color(line)
-                                                            .text_size(px(12.0))
-                                                            .text_color(argb_to_hsla(
-                                                                palette.on_surface_variant,
-                                                            ))
-                                                            .on_click(move |_, _, cx| {
-                                                                ctrl_c
-                                                                    .commitment_store
-                                                                    .cancel(&cid_cancel);
-                                                                cx.refresh_windows();
-                                                            })
-                                                            .child("Cancel"),
+                                                            )),
+                                                            "Cancel",
+                                                            None,
+                                                            EmbossedVariant::Neutral,
+                                                            palette,
+                                                            false,
+                                                        )
+                                                        .h(px(28.0))
+                                                        .px(px(10.0))
+                                                        .rounded(px(GestuRadius::SMALL))
+                                                        .text_size(px(12.0))
+                                                        .on_click(move |_, _, cx| {
+                                                            ctrl_c
+                                                                .commitment_store
+                                                                .cancel(&cid_cancel);
+                                                            cx.refresh_windows();
+                                                        }),
                                                     ),
                                             )
                                         })
@@ -1166,14 +1159,12 @@ fn render_world_actions_section(
             let entry_label = entry.label.clone();
             let entry_family = entry.family.clone();
 
-            div()
+            let _ = line;
+            recessed_well(palette)
                 .w_full()
                 .min_w_0()
                 .p(px(12.0))
                 .rounded(px(GestuRadius::CHIP))
-                .border_1()
-                .border_color(line)
-                .bg(argb_to_hsla(palette.surface_container))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1250,47 +1241,36 @@ fn render_world_actions_section(
                 )
                 .when(can_undo, |row| {
                     row.child(
-                        div()
-                            .id(SharedString::from(format!("trust-undo-{entry_id}")))
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(GestuRadius::SMALL))
-                            .bg(argb_to_hsla(palette.surface_container_high))
-                            .border_1()
-                            .border_color(line)
-                            .hover(|s| s.bg(argb_to_hsla(palette.secondary_container)))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(argb_to_hsla(palette.on_background))
-                            .on_click(move |_, _, cx| {
-                                mark_receipt_reverted(entry_id.clone());
-                                ctrl_undo.trust_ledger.append(TrustLedgerEntry {
-                                    id: Uuid::new_v4().to_string(),
-                                    timestamp_epoch_ms: Utc::now().timestamp_millis(),
-                                    event_type: "undo_receipt".into(),
-                                    family: entry_family.clone(),
-                                    trigger: "user_undo".into(),
-                                    actor: "user".into(),
-                                    authority: "interactive".into(),
-                                    outcome: "reverted".into(),
-                                    label: format!("Reverted: {entry_label}"),
-                                    run_id: None,
-                                    detail: Some(format!("Undo receipt for action {entry_id}")),
-                                });
-                                cx.refresh_windows();
-                            })
-                            .child(icon(
-                                IconName::Undo2,
-                                px(12.5),
-                                argb_to_hsla(palette.on_surface_variant),
-                            ))
-                            .child("Undo"),
+                        embossed_button(
+                            SharedString::from(format!("trust-undo-{entry_id}")),
+                            "Undo",
+                            Some(IconName::Undo2),
+                            EmbossedVariant::Neutral,
+                            palette,
+                            false,
+                        )
+                        .flex_shrink_0()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .text_size(px(11.5))
+                        .on_click(move |_, _, cx| {
+                            mark_receipt_reverted(entry_id.clone());
+                            ctrl_undo.trust_ledger.append(TrustLedgerEntry {
+                                id: Uuid::new_v4().to_string(),
+                                timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                                event_type: "undo_receipt".into(),
+                                family: entry_family.clone(),
+                                trigger: "user_undo".into(),
+                                actor: "user".into(),
+                                authority: "interactive".into(),
+                                outcome: "reverted".into(),
+                                label: format!("Reverted: {entry_label}"),
+                                run_id: None,
+                                detail: Some(format!("Undo receipt for action {entry_id}")),
+                            });
+                            cx.refresh_windows();
+                        }),
                     )
                 })
         }))
@@ -1330,7 +1310,7 @@ fn stat_card(
         .p(px(14.0))
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .child(
             div()
                 .flex()
@@ -1345,10 +1325,20 @@ fn stat_card(
                         .text_color(argb_to_hsla(palette.on_surface_variant))
                         .child(label),
                 )
-                .child(icon(glyph, px(14.0), argb_to_hsla(accent))),
+                .child(
+                    recessed_well(palette)
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(glyph, px(13.5), argb_to_hsla(accent))),
+                ),
         )
         .child(
             div()
+                .font_family("JetBrains Mono")
                 .text_size(px(22.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(argb_to_hsla(accent))

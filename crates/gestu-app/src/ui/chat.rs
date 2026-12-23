@@ -13,7 +13,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
-    ClipboardItem, Entity, Focusable as _, FontWeight, ImageSource, InteractiveElement,
+    BoxShadow, ClipboardItem, Entity, Focusable as _, FontWeight, ImageSource, InteractiveElement,
     IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, Point, SharedString,
     StatefulInteractiveElement, Styled, StyledImage as _, Window, div, img, linear_color_stop,
     linear_gradient, prelude::FluentBuilder as _, px,
@@ -21,7 +21,7 @@ use gpui_kit::{
 
 use crate::icons::icon;
 use crate::state::{AppController, AppRoute, SettingsSection, UiNotification};
-use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
+use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, darken_argb, hairline, lighten_argb};
 use crate::ui::composer::ComposerMenu;
 use crate::ui::dynamic_ui::DynamicUiContext;
 use crate::ui::file_paths::extract_context_dirs_from_conversation;
@@ -30,7 +30,10 @@ use crate::ui::markdown::{
 };
 use crate::ui::selectable_text::FileContextMenuCallback;
 use crate::ui::tokens::{
-    GestuRadius, GestuSemantics, GestuSpacing, GestuStroke, GestuTypeScale, bar_hairline,
+    CalloutTone, EmbossedVariant, GestuRadius, GestuSemantics, GestuSpacing, GestuStroke,
+    GestuTypeScale, accent_rule, approval_card_shell, bar_hairline, callout_shell, card_plate,
+    embossed_button, embossed_foreground, embossed_icon_button, hero_card_plate, recessed_well,
+    section_icon_tile, style_embossed_surface,
 };
 
 pub type StartEditFn = Arc<dyn Fn(usize, String, &mut Window, &mut gpui_kit::App) + 'static>;
@@ -551,45 +554,42 @@ pub fn render_chat(
                 .gap(px(8.0))
                 .py(px(6.0))
                 .child(
-                    div()
-                        .id("transcript-load-earlier")
-                        .cursor_pointer()
-                        .px(px(12.0))
-                        .py(px(5.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .border_1()
-                        .border_color(argb_to_hsla(palette.outline_variant))
-                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .on_click(move |_, _, cx| {
-                            win_more.set(win_more.get().saturating_add(100));
-                            cx.refresh_windows();
-                        })
-                        .child(format!(
+                    embossed_button(
+                        "transcript-load-earlier",
+                        format!(
                             "Show 100 earlier ({hidden_older_count} older messages hidden)"
-                        )),
+                        ),
+                        None,
+                        EmbossedVariant::Neutral,
+                        palette,
+                        false,
+                    )
+                    .h(px(28.0))
+                    .px(px(12.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .text_size(px(12.0))
+                    .on_click(move |_, _, cx| {
+                        win_more.set(win_more.get().saturating_add(100));
+                        cx.refresh_windows();
+                    }),
                 )
                 .child(
-                    div()
-                        .id("transcript-show-all")
-                        .cursor_pointer()
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(palette.surface_container_low))
-                        .border_1()
-                        .border_color(argb_to_hsla(palette.outline_variant))
-                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                        .text_size(px(11.5))
-                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .on_click(move |_, _, cx| {
-                            win_all.set(total_len.max(DEFAULT_TRANSCRIPT_WINDOW));
-                            cx.refresh_windows();
-                        })
-                        .child("Show all"),
+                    embossed_button(
+                        "transcript-show-all",
+                        "Show all",
+                        None,
+                        EmbossedVariant::Ghost,
+                        palette,
+                        false,
+                    )
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .text_size(px(11.5))
+                    .on_click(move |_, _, cx| {
+                        win_all.set(total_len.max(DEFAULT_TRANSCRIPT_WINDOW));
+                        cx.refresh_windows();
+                    }),
                 )
                 .into_any_element(),
         );
@@ -755,74 +755,76 @@ pub fn render_chat(
                 let send = inbox.clone();
                 let comp_i = comp_chip.clone();
                 let full = msg.clone();
-                row = row.child(
-                    div()
-                        .id(format!("steer-chip-{i}"))
-                        .cursor_pointer()
+                let chip_base = div()
+                    .id(format!("steer-chip-{i}"))
+                    .rounded(px(GestuRadius::PILL))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .max_w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .on_click(move |_, window, cx| {
+                        if edit.remove_id(i).is_some() {
+                            comp_i.update(cx, |st, cx_in| {
+                                st.set_value(&full, window, cx_in);
+                            });
+                            comp_i.read(cx).focus_handle(cx).focus(window, cx);
+                        }
+                        cx.refresh_windows();
+                    })
+                    .child(
+                        div()
+                            .text_size(px(crate::ui::tokens::GestuTypeScale::SMALL))
+                            .text_color(argb_to_hsla(palette.on_secondary_container))
+                            .truncate()
+                            .min_w_0()
+                            .child(label),
+                    )
+                    .child(
+                        embossed_button(
+                            format!("steer-now-{i}"),
+                            "Send now",
+                            None,
+                            EmbossedVariant::Primary,
+                            palette,
+                            false,
+                        )
+                        .flex_shrink_0()
+                        .h(px(24.0))
+                        .px(px(9.0))
                         .rounded(px(GestuRadius::PILL))
-                        .border_1()
-                        .border_color(argb_alpha(palette.secondary, 0.45))
-                        .bg(argb_to_hsla(palette.secondary_container))
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .hover(|s| s.opacity(0.92))
-                        .on_click(move |_, window, cx| {
-                            if edit.remove_id(i).is_some() {
-                                comp_i.update(cx, |st, cx_in| {
-                                    st.set_value(&full, window, cx_in);
-                                });
-                                comp_i.read(cx).focus_handle(cx).focus(window, cx);
-                            }
+                        .text_size(px(11.5))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            send.send_now(i);
                             cx.refresh_windows();
-                        })
-                        .child(
-                            div()
-                                .text_size(px(crate::ui::tokens::GestuTypeScale::SMALL))
-                                .text_color(argb_to_hsla(palette.on_secondary_container))
-                                .truncate()
-                                .min_w_0()
-                                .child(label),
+                        }),
+                    )
+                    .child(
+                        embossed_icon_button(
+                            format!("steer-chip-x-{i}"),
+                            IconName::X,
+                            22.0,
+                            12.0,
+                            EmbossedVariant::Ghost,
+                            false,
+                            palette,
                         )
-                        .max_w_full()
-                        .child(
-                            div()
-                                .id(format!("steer-now-{i}"))
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .rounded(px(9.))
-                                .px(px(8.))
-                                .py(px(3.))
-                                .bg(argb_to_hsla(palette.primary))
-                                .text_color(argb_to_hsla(palette.on_primary))
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .hover(|h| h.opacity(0.85))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    send.send_now(i);
-                                    cx.refresh_windows();
-                                })
-                                .child("Send now"),
-                        )
-                        .child(
-                            div()
-                                .id(format!("steer-chip-x-{i}"))
-                                .cursor_pointer()
-                                .px(px(2.0))
-                                .text_size(px(crate::ui::tokens::GestuTypeScale::SMALL))
-                                .text_color(argb_to_hsla(palette.on_secondary_container))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    let _ = discard.remove_id(i);
-                                    cx.refresh_windows();
-                                })
-                                .child("×"),
-                        ),
-                );
+                        .rounded(px(GestuRadius::PILL))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = discard.remove_id(i);
+                            cx.refresh_windows();
+                        }),
+                    );
+                row = row.child(style_embossed_surface(
+                    chip_base,
+                    EmbossedVariant::Tonal,
+                    palette,
+                    false,
+                ));
             }
             row
         })
@@ -840,86 +842,72 @@ pub fn render_chat(
                         .gap(px(6.0))
                         .when(show_jump, |row| {
                             row.child(
-                                div()
-                                    .id("jump-to-latest")
-                                    .cursor_pointer()
-                                    .h(px(32.0))
-                                    .px(px(13.0))
-                                    .rounded(px(GestuRadius::PILL))
-                                    .border_1()
-                                    .border_color(argb_alpha(palette.secondary, 0.45))
-                                    .bg(argb_to_hsla(palette.secondary_container))
-                                    .shadow_md()
-                                    .hover(|s| s.opacity(0.92))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .on_click(move |_, _, cx| {
-                                        jump_lock.set(true);
-                                        jump_scroll.scroll_to_bottom();
-                                        cx.refresh_windows();
-                                    })
-                                    .child(icon(
-                                        IconName::ArrowDown,
-                                        px(14.0),
-                                        argb_to_hsla(palette.on_secondary_container),
-                                    ))
-                                    .child(
-                                        div()
-                                            .whitespace_nowrap()
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(argb_to_hsla(
-                                                palette.on_secondary_container,
-                                            ))
-                                            .child(if is_streaming {
-                                                "Follow reply"
-                                            } else {
-                                                "Jump to latest"
-                                            }),
-                                    ),
+                                embossed_button(
+                                    "jump-to-latest",
+                                    if is_streaming {
+                                        "Follow reply"
+                                    } else {
+                                        "Jump to latest"
+                                    },
+                                    Some(IconName::ArrowDown),
+                                    EmbossedVariant::Tonal,
+                                    palette,
+                                    false,
+                                )
+                                .h(px(32.0))
+                                .px(px(13.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .text_size(px(12.0))
+                                .on_click(move |_, _, cx| {
+                                    jump_lock.set(true);
+                                    jump_scroll.scroll_to_bottom();
+                                    cx.refresh_windows();
+                                }),
                             )
                         })
                         .when(show_following_pill, |row| {
-                            row.child(
-                                div()
-                                    .id("follow-lock")
-                                    .cursor_pointer()
-                                    .h(px(28.0))
-                                    .px(px(11.0))
-                                    .rounded(px(GestuRadius::PILL))
-                                    .border_1()
-                                    .border_color(argb_alpha(palette.primary, 0.35))
-                                    .bg(argb_to_hsla(palette.surface_container_high))
-                                    .shadow_sm()
-                                    .hover(|s| {
-                                        s.bg(argb_to_hsla(palette.surface_container_highest))
-                                    })
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .on_click(move |_, _, cx| {
-                                        follow_pause_lock.set(false);
-                                        cx.refresh_windows();
-                                    })
-                                    .child(
-                                        div()
-                                            .w(px(6.5))
-                                            .h(px(6.5))
-                                            .rounded(px(GestuRadius::PILL))
-                                            .bg(argb_to_hsla(palette.primary)),
-                                    )
-                                    .child(
-                                        div()
-                                            .whitespace_nowrap()
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                                            .child("Following"),
-                                    ),
-                            )
+                            let follow_base = div()
+                                .id("follow-lock")
+                                .h(px(28.0))
+                                .px(px(11.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .on_click(move |_, _, cx| {
+                                    follow_pause_lock.set(false);
+                                    cx.refresh_windows();
+                                })
+                                .child(
+                                    div()
+                                        .w(px(6.5))
+                                        .h(px(6.5))
+                                        .rounded(px(GestuRadius::PILL))
+                                        .bg(argb_to_hsla(palette.primary))
+                                        .shadow(vec![
+                                            BoxShadow::new(
+                                                px(0.0),
+                                                px(0.0),
+                                                argb_alpha(palette.primary, 0.72),
+                                            )
+                                            .blur_radius(px(5.0)),
+                                        ]),
+                                )
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(argb_to_hsla(palette.on_background))
+                                        .child("Following"),
+                                );
+                            row.child(style_embossed_surface(
+                                follow_base,
+                                EmbossedVariant::Neutral,
+                                palette,
+                                false,
+                            ))
                         }),
                 ),
             )
@@ -1317,14 +1305,18 @@ pub fn render_chat(
                                         })
                                         .child({
                                             let c_voice = ctrl.clone();
-                                            let color = if voice_on {
-                                                palette.secondary
+                                            let variant = if voice_on {
+                                                EmbossedVariant::Tonal
+                                            } else {
+                                                EmbossedVariant::Neutral
+                                            };
+                                            let accent_fg = argb_to_hsla(if voice_on {
+                                                palette.on_secondary_container
                                             } else {
                                                 palette.primary
-                                            };
-                                            div()
+                                            });
+                                            let voice_base = div()
                                                 .id("voice-mode-btn")
-                                                .cursor_pointer()
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.0))
@@ -1335,27 +1327,31 @@ pub fn render_chat(
                                                 }))
                                                 .h(px(30.0))
                                                 .rounded(px(GestuRadius::PILL))
-                                                .bg(argb_alpha(color, 0.10))
-                                                .hover(move |s| s.bg(argb_alpha(color, 0.19)))
                                                 .text_size(px(12.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(argb_to_hsla(color))
                                                 .child(icon(
                                                     IconName::AudioLines,
                                                     px(16.),
-                                                    argb_to_hsla(color),
+                                                    accent_fg,
                                                 ))
                                                 .when(resp.composer_show_voice_label, |btn| {
-                                                    btn.child(if voice_on {
-                                                        "Live"
-                                                    } else {
-                                                        "Voice"
-                                                    })
+                                                    btn.child(
+                                                        div()
+                                                            .text_color(accent_fg)
+                                                            .child(if voice_on {
+                                                                "Live"
+                                                            } else {
+                                                                "Voice"
+                                                            }),
+                                                    )
                                                 })
                                                 .on_click(move |_, _, cx| {
                                                     c_voice.toggle_voice_mode();
                                                     cx.refresh_windows();
-                                                })
+                                                });
+                                            style_embossed_surface(
+                                                voice_base, variant, palette, false,
+                                            )
                                         }),
                                 ),
                         )
@@ -1421,141 +1417,121 @@ pub fn render_chat(
                                 .gap(px(8.0))
                                 .child(left)
                                 .when(is_streaming, |el| {
+                                    let stop_base = div()
+                                        .id("stop-stream-btn")
+                                        .flex_shrink_0()
+                                        .w(px(40.0))
+                                        .h(px(40.0))
+                                        .rounded(px(GestuRadius::PILL))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(move |_, _, _| {
+                                            ctrl_stop.stop_streaming();
+                                        })
+                                        .child(icon(
+                                            IconName::Square,
+                                            px(15.0),
+                                            embossed_foreground(
+                                                EmbossedVariant::Danger,
+                                                palette,
+                                                false,
+                                            ),
+                                        ));
                                     el.child(
-                                        div()
-                                            .id("steer-msg-btn")
-                                            .cursor_pointer()
-                                            .flex_shrink_0()
-                                            .h(px(34.0))
-                                            .px(px(13.0))
-                                            .rounded(px(GestuRadius::PILL))
-                                            .flex()
-                                            .items_center()
-                                            .bg(argb_to_hsla(palette.secondary_container))
-                                            .border_1()
-                                            .border_color(argb_alpha(palette.secondary, 0.40))
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(argb_to_hsla(
-                                                palette.on_secondary_container,
-                                            ))
-                                            .on_click(move |_, window, cx| {
-                                                let text =
-                                                    comp_for_steer.read(cx).value().to_string();
-                                                if !text.trim().is_empty() {
-                                                    comp_for_steer_clear.update(cx, |st, cx_in| {
-                                                        st.set_value("", window, cx_in);
-                                                    });
-                                                    ctrl_steer.send_user_message(text);
-                                                }
-                                            })
-                                            .child("Steer"),
+                                        embossed_button(
+                                            "steer-msg-btn",
+                                            "Steer",
+                                            None,
+                                            EmbossedVariant::Tonal,
+                                            palette,
+                                            false,
+                                        )
+                                        .flex_shrink_0()
+                                        .h(px(34.0))
+                                        .px(px(14.0))
+                                        .rounded(px(GestuRadius::PILL))
+                                        .on_click(move |_, window, cx| {
+                                            let text =
+                                                comp_for_steer.read(cx).value().to_string();
+                                            if !text.trim().is_empty() {
+                                                comp_for_steer_clear.update(cx, |st, cx_in| {
+                                                    st.set_value("", window, cx_in);
+                                                });
+                                                ctrl_steer.send_user_message(text);
+                                            }
+                                        }),
                                     )
-                                    .child(
-                                        div()
-                                            .id("stop-stream-btn")
-                                            .cursor_pointer()
-                                            .flex_shrink_0()
-                                            .w(px(40.0))
-                                            .h(px(40.0))
-                                            .rounded(px(GestuRadius::PILL))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .bg(argb_to_hsla(palette.error_container))
-                                            .border_1()
-                                            .border_color(argb_alpha(palette.error, 0.45))
-                                            .hover(|s| s.bg(argb_alpha(palette.error, 0.35)))
-                                            .on_click(move |_, _, _| {
-                                                ctrl_stop.stop_streaming();
-                                            })
-                                            .child(icon(
-                                                IconName::Square,
-                                                px(15.0),
-                                                argb_to_hsla(palette.on_error_container),
-                                            )),
-                                    )
+                                    .child(style_embossed_surface(
+                                        stop_base,
+                                        EmbossedVariant::Danger,
+                                        palette,
+                                        false,
+                                    ))
                                 })
                                 .when(!is_streaming && speaking_id.is_some(), |el| {
                                     el.child(
-                                        div()
-                                            .id("stop-speaking-composer-btn")
-                                            .cursor_pointer()
-                                            .flex_shrink_0()
-                                            .h(px(36.0))
-                                            .px(px(12.0))
-                                            .rounded(px(GestuRadius::PILL))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .bg(argb_to_hsla(palette.error_container))
-                                            .border_1()
-                                            .border_color(argb_alpha(palette.error, 0.45))
-                                            .hover(|s| s.bg(argb_alpha(palette.error, 0.35)))
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(argb_to_hsla(palette.on_error_container))
-                                            .on_click(move |_, _, cx| {
-                                                ctrl_stop_voice.stop_speaking();
-                                                ctrl_stop_voice.resume_voice_listening();
-                                                cx.refresh_windows();
-                                            })
-                                            .child(icon(
-                                                IconName::VolumeX,
-                                                px(14.0),
-                                                argb_to_hsla(palette.on_error_container),
-                                            ))
-                                            .child("Stop"),
+                                        embossed_button(
+                                            "stop-speaking-composer-btn",
+                                            "Stop",
+                                            Some(IconName::VolumeX),
+                                            EmbossedVariant::Danger,
+                                            palette,
+                                            false,
+                                        )
+                                        .flex_shrink_0()
+                                        .h(px(36.0))
+                                        .px(px(13.0))
+                                        .rounded(px(GestuRadius::PILL))
+                                        .text_size(px(12.0))
+                                        .on_click(move |_, _, cx| {
+                                            ctrl_stop_voice.stop_speaking();
+                                            ctrl_stop_voice.resume_voice_listening();
+                                            cx.refresh_windows();
+                                        }),
                                     )
                                 })
                                 .when(!is_streaming, |el| {
-                                    el.child(
-                                        div()
-                                            .id("send-msg-btn")
-                                            .flex_shrink_0()
-                                            .w(px(40.0))
-                                            .h(px(40.0))
-                                            .rounded(px(GestuRadius::PILL))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .bg(if has_draft {
-                                                argb_to_hsla(palette.primary)
-                                            } else {
-                                                argb_alpha(palette.on_surface_variant, 0.16)
-                                            })
-                                            .when(has_draft, |b| {
-                                                b.cursor_pointer().hover(|s| {
-                                                    s.bg(argb_alpha(palette.primary, 0.88))
-                                                })
-                                            })
-                                            .on_click(move |_, window, cx| {
-                                                let text =
-                                                    comp_for_send.read(cx).value().to_string();
-                                                if text.trim().is_empty()
-                                                    && pending_attachment_count == 0
-                                                {
-                                                    return;
-                                                }
-                                                crate::ui::home::submit(
-                                                    &ctrl_send,
-                                                    &comp_for_clear,
-                                                    text,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })
-                                            .child(icon(
-                                                IconName::ArrowUp,
-                                                px(18.0),
-                                                if has_draft {
-                                                    argb_to_hsla(palette.on_primary)
-                                                } else {
-                                                    argb_alpha(palette.on_surface_variant, 0.55)
-                                                },
-                                            )),
-                                    )
+                                    let send_base = div()
+                                        .id("send-msg-btn")
+                                        .flex_shrink_0()
+                                        .w(px(40.0))
+                                        .h(px(40.0))
+                                        .rounded(px(GestuRadius::PILL))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(move |_, window, cx| {
+                                            let text =
+                                                comp_for_send.read(cx).value().to_string();
+                                            if text.trim().is_empty()
+                                                && pending_attachment_count == 0
+                                            {
+                                                return;
+                                            }
+                                            crate::ui::home::submit(
+                                                &ctrl_send,
+                                                &comp_for_clear,
+                                                text,
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .child(icon(
+                                            IconName::ArrowUp,
+                                            px(18.0),
+                                            embossed_foreground(
+                                                EmbossedVariant::Primary,
+                                                palette,
+                                                !has_draft,
+                                            ),
+                                        ));
+                                    el.child(style_embossed_surface(
+                                        send_base,
+                                        EmbossedVariant::Primary,
+                                        palette,
+                                        !has_draft,
+                                    ))
                                 })
                         }),
                 )
@@ -1755,35 +1731,51 @@ pub fn render_chat(
                                     )
                                 })
                                 .when(full_access && resp.header_show_status_pills, |el| {
-                                    el.child(
-                                        div()
-                                            .id("header-full-access-pill")
-                                            .cursor_pointer()
-                                            .flex_shrink_0()
-                                            .px(px(9.0))
-                                            .py(px(4.0))
-                                            .rounded(px(GestuRadius::PILL))
-                                            .bg(argb_to_hsla(palette.error_container))
-                                            .border_1()
-                                            .border_color(argb_alpha(palette.error, 0.55))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(argb_to_hsla(palette.on_error_container))
-                                            .on_click(move |_, _, cx| {
-                                                ctrl_full_access.disable_full_access();
-                                                cx.refresh_windows();
-                                            })
-                                            .child("Full Access")
-                                            .child(icon(
-                                                IconName::X,
-                                                px(11.5),
-                                                argb_to_hsla(palette.on_error_container),
-                                            )),
-                                    )
+                                    let danger_fg = embossed_foreground(
+                                        EmbossedVariant::Danger,
+                                        palette,
+                                        false,
+                                    );
+                                    let led_col = lighten_argb(palette.error, 0.72);
+                                    let pill_base = div()
+                                        .id("header-full-access-pill")
+                                        .flex_shrink_0()
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded(px(GestuRadius::PILL))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .on_click(move |_, _, cx| {
+                                            ctrl_full_access.disable_full_access();
+                                            cx.refresh_windows();
+                                        })
+                                        .child(
+                                            div()
+                                                .w(px(6.5))
+                                                .h(px(6.5))
+                                                .rounded(px(GestuRadius::PILL))
+                                                .bg(argb_to_hsla(led_col))
+                                                .shadow(vec![
+                                                    BoxShadow::new(
+                                                        px(0.0),
+                                                        px(0.0),
+                                                        argb_alpha(led_col, 0.85),
+                                                    )
+                                                    .blur_radius(px(5.0)),
+                                                ]),
+                                        )
+                                        .child("Full Access")
+                                        .child(icon(IconName::X, px(11.5), danger_fg));
+                                    el.child(style_embossed_surface(
+                                        pill_base,
+                                        EmbossedVariant::Danger,
+                                        palette,
+                                        false,
+                                    ))
                                 })
                                 .when(
                                     !memory_writes_enabled
@@ -1791,44 +1783,18 @@ pub fn render_chat(
                                         && resp.header_show_status_pills,
                                     |el| {
                                         let ctrl_mem_pill = ctrl.clone();
-                                        el.child(
-                                            div()
-                                                .id("header-memory-paused-pill")
-                                                .cursor_pointer()
-                                                .flex_shrink_0()
-                                                .px(px(9.0))
-                                                .py(px(4.0))
-                                                .rounded(px(GestuRadius::PILL))
-                                                .bg(argb_to_hsla(sem.status_warn_container))
-                                                .border_1()
-                                                .border_color(argb_alpha(sem.status_warn, 0.55))
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(5.0))
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(argb_to_hsla(
-                                                    sem.on_status_warn_container,
-                                                ))
-                                                .on_click(move |_, _, cx| {
-                                                    ctrl_mem_pill
-                                                        .settings
-                                                        .set_memory_writes_enabled(true);
-                                                    cx.refresh_windows();
-                                                })
-                                                .child(icon(
-                                                    IconName::Pause,
-                                                    px(11.5),
-                                                    argb_to_hsla(sem.on_status_warn_container),
-                                                ))
-                                                .child("No Memories")
-                                                .child(icon(
-                                                    IconName::X,
-                                                    px(11.0),
-                                                    argb_to_hsla(sem.on_status_warn_container),
-                                                )),
-                                        )
+                                        el.child(embossed_warning_status_pill(
+                                            "header-memory-paused-pill",
+                                            Some(IconName::Pause),
+                                            "No Memories",
+                                            palette,
+                                            move |cx| {
+                                                ctrl_mem_pill
+                                                    .settings
+                                                    .set_memory_writes_enabled(true);
+                                                cx.refresh_windows();
+                                            },
+                                        ))
                                     },
                                 ),
                         )
@@ -1841,175 +1807,137 @@ pub fn render_chat(
                                 .gap(px(6.0))
                                 // Dry-Run pill shown inline ONLY when enabled and space permits
                                 .when(dry_run && resp.header_show_status_pills, |row| {
-                                    row.child(
-                                        div()
-                                            .id("header-dry-run-toggle")
-                                            .cursor_pointer()
-                                            .px(px(10.0))
-                                            .py(px(5.0))
-                                            .rounded(px(GestuRadius::PILL))
-                                            .bg(argb_to_hsla(sem.status_warn_container))
-                                            .border_1()
-                                            .border_color(argb_alpha(sem.status_warn, 0.55))
-                                            .hover(|s| s.opacity(0.90))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(argb_to_hsla(sem.on_status_warn_container))
-                                            .on_click(move |_, _, cx| {
-                                                ctrl_dry_run.toggle_dry_run();
-                                                cx.refresh_windows();
-                                            })
-                                            .child("Dry-Run: ON")
-                                            .child(icon(
-                                                IconName::X,
-                                                px(11.5),
-                                                argb_to_hsla(sem.on_status_warn_container),
-                                            )),
-                                    )
+                                    row.child(embossed_warning_status_pill(
+                                        "header-dry-run-toggle",
+                                        None,
+                                        "Dry-Run: ON",
+                                        palette,
+                                        move |cx| {
+                                            ctrl_dry_run.toggle_dry_run();
+                                            cx.refresh_windows();
+                                        },
+                                    ))
                                 })
                                 // Compact Today pill with open-item badge (collapses into `⋯` on narrow windows)
                                 .when(resp.header_show_today, |row| {
-                                    row.child(
-                                        div()
-                                            .id("header-today-pill")
-                                            .cursor_pointer()
-                                            .h(px(30.0))
-                                            .px(px(11.0))
-                                            .rounded(px(GestuRadius::PILL))
-                                            .bg(if today_drawer_open && win_width_px >= 1180.0 {
-                                                argb_to_hsla(palette.secondary_container)
+                                    let today_active = today_drawer_open && win_width_px >= 1180.0;
+                                    let today_base = div()
+                                        .id("header-today-pill")
+                                        .h(px(30.0))
+                                        .px(px(11.0))
+                                        .rounded(px(GestuRadius::PILL))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .on_click(move |_, win, cx| {
+                                            let w = f32::from(win.bounds().size.width);
+                                            if w >= 1180.0 {
+                                                let prev = ctrl_today_top
+                                                    .today_drawer_open
+                                                    .load(Ordering::SeqCst);
+                                                ctrl_today_top
+                                                    .today_drawer_open
+                                                    .store(!prev, Ordering::SeqCst);
                                             } else {
-                                                argb_to_hsla(palette.surface_container)
-                                            })
-                                            .border_1()
-                                            .border_color(
-                                                if today_drawer_open && win_width_px >= 1180.0 {
-                                                    argb_alpha(palette.secondary, 0.55)
-                                                } else {
-                                                    line
-                                                },
-                                            )
-                                            .hover(|s| {
-                                                s.bg(argb_to_hsla(palette.surface_container_high))
-                                            })
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .on_click(move |_, win, cx| {
-                                                let w = f32::from(win.bounds().size.width);
-                                                if w >= 1180.0 {
-                                                    let prev = ctrl_today_top
-                                                        .today_drawer_open
-                                                        .load(Ordering::SeqCst);
-                                                    ctrl_today_top
-                                                        .today_drawer_open
-                                                        .store(!prev, Ordering::SeqCst);
-                                                } else {
-                                                    *write_recover(&ctrl_today_top.active_route) =
-                                                        AppRoute::Today;
-                                                }
-                                                cx.refresh_windows();
-                                            })
-                                            .child(icon(
-                                                IconName::CalendarDays,
-                                                px(13.5),
-                                                argb_to_hsla(
-                                                    if today_drawer_open && win_width_px >= 1180.0 {
-                                                        palette.on_secondary_container
-                                                    } else {
-                                                        palette.secondary
-                                                    },
-                                                ),
-                                            ))
-                                            .child(
-                                                div()
-                                                    .whitespace_nowrap()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(argb_to_hsla(
-                                                        if today_drawer_open
-                                                            && win_width_px >= 1180.0
-                                                        {
-                                                            palette.on_secondary_container
-                                                        } else {
-                                                            palette.on_background
-                                                        },
-                                                    ))
-                                                    .child("Today"),
-                                            )
-                                            .when(open_focus_count > 0, |pill| {
-                                                pill.child(
-                                                    div()
-                                                        .px(px(6.0))
-                                                        .py(px(1.0))
-                                                        .rounded(px(GestuRadius::PILL))
-                                                        .bg(argb_to_hsla(palette.primary_container))
-                                                        .font_family("JetBrains Mono")
-                                                        .text_size(px(10.5))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(argb_to_hsla(
-                                                            palette.on_primary_container,
-                                                        ))
-                                                        .child(open_focus_count.to_string()),
-                                                )
+                                                *write_recover(&ctrl_today_top.active_route) =
+                                                    AppRoute::Today;
+                                            }
+                                            cx.refresh_windows();
+                                        })
+                                        .child(icon(
+                                            IconName::CalendarDays,
+                                            px(13.5),
+                                            argb_to_hsla(if today_active {
+                                                palette.on_secondary_container
+                                            } else {
+                                                palette.secondary
                                             }),
-                                    )
+                                        ))
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(argb_to_hsla(if today_active {
+                                                    palette.on_secondary_container
+                                                } else {
+                                                    palette.on_background
+                                                }))
+                                                .child("Today"),
+                                        )
+                                        .when(open_focus_count > 0, |pill| {
+                                            pill.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(GestuRadius::PILL))
+                                                    .bg(argb_to_hsla(palette.primary_container))
+                                                    .font_family("JetBrains Mono")
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(argb_to_hsla(
+                                                        palette.on_primary_container,
+                                                    ))
+                                                    .child(open_focus_count.to_string()),
+                                            )
+                                        });
+                                    row.child(style_embossed_surface(
+                                        today_base,
+                                        if today_active {
+                                            EmbossedVariant::Tonal
+                                        } else {
+                                            EmbossedVariant::Neutral
+                                        },
+                                        palette,
+                                        false,
+                                    ))
                                 })
                                 // Theme quick-cycle pill (collapses into `⋯` when narrow/medium)
                                 .when(resp.header_show_theme, |row| {
-                                    row.child(
-                                        div()
-                                            .id("header-theme-toggle")
-                                            .cursor_pointer()
-                                            .h(px(30.0))
-                                            .px(px(11.0))
-                                            .rounded(px(GestuRadius::PILL))
-                                            .bg(argb_to_hsla(palette.surface_container))
-                                            .border_1()
-                                            .border_color(line)
-                                            .hover(|s| {
-                                                s.bg(argb_to_hsla(palette.surface_container_high))
-                                            })
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .on_click(move |_, _, cx| {
-                                                let all = ThemeMode::ALL;
-                                                let cur = ctrl_theme.settings.theme_mode();
-                                                let idx = all
-                                                    .iter()
-                                                    .position(|&m| m == cur)
-                                                    .unwrap_or(0);
-                                                let next = all[(idx + 1) % all.len()];
-                                                ctrl_theme.settings.set_theme_mode(next);
-                                                let _ = ctrl_theme
-                                                    .ui_tx
-                                                    .send(UiNotification::ThemeChanged);
-                                                cx.refresh_windows();
-                                            })
-                                            .child(icon(
-                                                IconName::Palette,
-                                                px(13.0),
-                                                argb_to_hsla(palette.on_surface_variant),
-                                            ))
-                                            .child(
-                                                div()
-                                                    .whitespace_nowrap()
-                                                    .text_size(px(12.0))
-                                                    .text_color(argb_to_hsla(
-                                                        palette.on_surface_variant,
-                                                    ))
-                                                    .child(
-                                                        ctrl.settings.theme_mode().display_name(),
-                                                    ),
-                                            ),
-                                    )
+                                    let theme_base = div()
+                                        .id("header-theme-toggle")
+                                        .h(px(30.0))
+                                        .px(px(11.0))
+                                        .rounded(px(GestuRadius::PILL))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .on_click(move |_, _, cx| {
+                                            let all = ThemeMode::ALL;
+                                            let cur = ctrl_theme.settings.theme_mode();
+                                            let idx = all
+                                                .iter()
+                                                .position(|&m| m == cur)
+                                                .unwrap_or(0);
+                                            let next = all[(idx + 1) % all.len()];
+                                            ctrl_theme.settings.set_theme_mode(next);
+                                            let _ = ctrl_theme
+                                                .ui_tx
+                                                .send(UiNotification::ThemeChanged);
+                                            cx.refresh_windows();
+                                        })
+                                        .child(icon(
+                                            IconName::Palette,
+                                            px(13.0),
+                                            argb_to_hsla(palette.on_surface_variant),
+                                        ))
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.0))
+                                                .text_color(argb_to_hsla(palette.on_background))
+                                                .child(
+                                                    ctrl.settings.theme_mode().display_name(),
+                                                ),
+                                        );
+                                    row.child(style_embossed_surface(
+                                        theme_base,
+                                        EmbossedVariant::Neutral,
+                                        palette,
+                                        false,
+                                    ))
                                 })
                                 .when(content_width_px >= 610., |b| b.child(super::work::toggle(ctrl, palette, content_width_px >= 980.)))
                                 .child(super::agents::toggle_button(ctrl, palette, content_width_px >= 980., agents_visible && !super::work::enabled(ctrl)))
@@ -2051,13 +1979,9 @@ pub fn render_chat(
                     .px(px(24.0))
                     .pt(px(12.0))
                     .child(
-                        div()
+                        callout_shell(CalloutTone::Error, palette)
                             .w_full()
                             .p(px(12.0))
-                            .rounded(px(GestuRadius::CARD))
-                            .border_1()
-                            .border_color(argb_alpha(palette.error, 0.45))
-                            .bg(argb_to_hsla(palette.error_container))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -2068,28 +1992,30 @@ pub fn render_chat(
                                     .flex_1()
                                     .min_w_0()
                                     .text_size(px(12.5))
-                                    .text_color(argb_to_hsla(palette.on_error_container))
+                                    .text_color(argb_to_hsla(palette.on_background))
                                     .child(issue),
                             )
                             .child(
-                                div()
-                                    .id("chat-db-issue-dismiss")
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(GestuRadius::SMALL))
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(argb_to_hsla(palette.on_error_container))
-                                    .on_click(move |_, _, cx| {
-                                        c_clear.clear_db_issue();
-                                        let _ = c_clear
-                                            .ui_tx
-                                            .send(crate::state::UiNotification::Refresh);
-                                        cx.refresh_windows();
-                                    })
-                                    .child("Dismiss"),
+                                embossed_button(
+                                    "chat-db-issue-dismiss",
+                                    "Dismiss",
+                                    None,
+                                    EmbossedVariant::Neutral,
+                                    palette,
+                                    false,
+                                )
+                                .flex_shrink_0()
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(GestuRadius::SMALL))
+                                .text_size(px(12.0))
+                                .on_click(move |_, _, cx| {
+                                    c_clear.clear_db_issue();
+                                    let _ = c_clear
+                                        .ui_tx
+                                        .send(crate::state::UiNotification::Refresh);
+                                    cx.refresh_windows();
+                                }),
                             ),
                     ),
             )
@@ -2100,24 +2026,24 @@ pub fn render_chat(
             let g_session = ctrl.gates.action.clone();
             let g_deny = ctrl.gates.action.clone();
             let req_id = req.id;
-            let allow_session_pill = req.action_type.allows_session_consent()
-            .then(|| {
-                div()
-                    .id(SharedString::from("gate-action-allow-session"))
-                    .cursor_pointer()
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .rounded(px(GestuRadius::SMALL))
-                    .bg(argb_to_hsla(palette.surface_container_high))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(argb_to_hsla(palette.primary))
-                    .on_click(move |_, _, cx| {
-                        g_session.respond_allow_session(req_id);
-                        cx.refresh_windows();
-                    })
-                    .child("Allow for session")
-                    .into_any_element()
+            let allow_session_pill = req.action_type.allows_session_consent().then(|| {
+                embossed_button(
+                    SharedString::from("gate-action-allow-session"),
+                    "Allow for session",
+                    Some(IconName::ShieldCheck),
+                    EmbossedVariant::Tonal,
+                    palette,
+                    false,
+                )
+                .h(px(30.0))
+                .px(px(12.0))
+                .rounded(px(GestuRadius::CONTROL))
+                .text_size(px(12.0))
+                .on_click(move |_, _, cx| {
+                    g_session.respond_allow_session(req_id);
+                    cx.refresh_windows();
+                })
+                .into_any_element()
             });
             el.child(approval_banner_with_edit(
                 "gate-action",
@@ -2145,8 +2071,9 @@ pub fn render_chat(
             let g_allow = ctrl.gates.root.clone();
             let g_deny = ctrl.gates.root.clone();
             let req_id = req.id;
-            el.child(approval_banner(
+            el.child(approval_banner_toned(
                 "gate-root",
+                CalloutTone::Warning,
                 palette,
                 &format!(
                     "Allow this administrator command once?{}",
@@ -2159,6 +2086,7 @@ pub fn render_chat(
                 move || {
                     g_deny.respond(req_id, false);
                 },
+                None,
             ))
         })
         .when_some(mem_req, |el, req| {
@@ -2209,43 +2137,46 @@ pub fn render_chat(
                 let extra_pills = div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
                     .child(
-                        div()
-                            .id(SharedString::from("gate-plan-workspace"))
-                            .cursor_pointer()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(GestuRadius::SMALL))
-                            .bg(argb_to_hsla(palette.surface_container_high))
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(argb_to_hsla(palette.primary))
-                            .on_click(move |_, _, cx| {
-                                g_ws.respond(
-                                    req_id,
-                                    gestu_tools::gates::PlanApprovalDecision::ApproveWorkspaceForTurn,
-                                );
-                                cx.refresh_windows();
-                            })
-                            .child("Allow workspace"),
+                        embossed_button(
+                            SharedString::from("gate-plan-workspace"),
+                            "Allow workspace",
+                            Some(IconName::Folder),
+                            EmbossedVariant::Tonal,
+                            palette,
+                            false,
+                        )
+                        .h(px(30.0))
+                        .px(px(12.0))
+                        .rounded(px(GestuRadius::CONTROL))
+                        .text_size(px(12.0))
+                        .on_click(move |_, _, cx| {
+                            g_ws.respond(
+                                req_id,
+                                gestu_tools::gates::PlanApprovalDecision::ApproveWorkspaceForTurn,
+                            );
+                            cx.refresh_windows();
+                        }),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from("gate-plan-edit"))
-                            .cursor_pointer()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(GestuRadius::SMALL))
-                            .bg(argb_to_hsla(palette.surface_container_high))
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(argb_to_hsla(palette.on_background))
-                            .on_click(move |_, window, app| {
-                                editor_click.begin(window, app, &req_click);
-                            })
-                            .child("Edit"),
+                        embossed_button(
+                            SharedString::from("gate-plan-edit"),
+                            "Edit",
+                            Some(IconName::Pencil),
+                            EmbossedVariant::Tonal,
+                            palette,
+                            false,
+                        )
+                        .h(px(30.0))
+                        .px(px(12.0))
+                        .rounded(px(GestuRadius::CONTROL))
+                        .text_size(px(12.0))
+                        .on_click(move |_, window, app| {
+                            editor_click.begin(window, app, &req_click);
+                        }),
                     );
                 el.child(approval_banner_with_edit(
                     "gate-plan",
@@ -2958,35 +2889,27 @@ pub fn render_chat(
                                                                 )),
                                                         )
                                                         .child(
-                                                            div()
-                                                                .id(SharedString::from(format!(
+                                                            embossed_button(
+                                                                SharedString::from(format!(
                                                                     "subagent-kill-{}",
                                                                     sub.agent_id
-                                                                )))
-                                                                .cursor_pointer()
-                                                                .px(px(7.0))
-                                                                .h(px(22.0))
-                                                                .rounded(px(GestuRadius::SMALL))
-                                                                .bg(argb_to_hsla(palette.error_container))
-                                                                .text_color(argb_to_hsla(palette.on_error_container))
-                                                                .flex()
-                                                                .flex_row()
-                                                                .items_center()
-                                                                .gap(px(4.0))
-                                                                .text_size(px(11.0))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .hover(|s| s.opacity(0.88))
-                                                                .on_click(move |_, _, app| {
-                                                                    let _ = gestu_tools::subagent::SubagentManager::global()
-                                                                        .kill(&kill_id, false, &kill_ctrl.data_dir);
-                                                                    app.refresh_windows();
-                                                                })
-                                                                .child(icon(
-                                                                    IconName::Square,
-                                                                    px(10.0),
-                                                                    argb_to_hsla(palette.on_error_container),
-                                                                ))
-                                                                .child("Stop"),
+                                                                )),
+                                                                "Stop",
+                                                                Some(IconName::Square),
+                                                                EmbossedVariant::Danger,
+                                                                palette,
+                                                                false,
+                                                            )
+                                                            .h(px(24.0))
+                                                            .px(px(8.0))
+                                                            .gap(px(4.0))
+                                                            .rounded(px(GestuRadius::SMALL))
+                                                            .text_size(px(11.0))
+                                                            .on_click(move |_, _, app| {
+                                                                let _ = gestu_tools::subagent::SubagentManager::global()
+                                                                    .kill(&kill_id, false, &kill_ctrl.data_dir);
+                                                                app.refresh_windows();
+                                                            }),
                                                         ),
                                                 )
                                         })),
@@ -3148,17 +3071,12 @@ fn render_voice_card(
     let engine_label = format!("{mic} · {hotkey}");
     let single_line_preview = heard.split_whitespace().collect::<Vec<_>>().join(" ");
 
-    div()
+    hero_card_plate(palette)
         .w_full()
         .max_w(px(780.0))
         .mx_auto()
         .px(px(14.0))
-        .py(px(if collapsed { 7.0 } else { 10.0 }))
-        .rounded(px(GestuRadius::CARD))
-        .bg(argb_to_hsla(palette.surface_container_high))
-        .border_1()
-        .border_color(argb_alpha(palette.secondary, 0.38))
-        .shadow_md()
+        .py(px(if collapsed { 8.0 } else { 12.0 }))
         .flex()
         .flex_col()
         .gap(px(8.0))
@@ -3227,6 +3145,8 @@ fn render_voice_card(
                                 .py(px(2.0))
                                 .rounded(px(GestuRadius::PILL))
                                 .bg(argb_to_hsla(palette.secondary_container))
+                                .border_1()
+                                .border_color(argb_alpha(palette.secondary, 0.45))
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(argb_to_hsla(palette.on_secondary_container))
@@ -3265,37 +3185,47 @@ fn render_voice_card(
                 // One-click Silence ("Stop") button whenever Jenny is actively speaking a final reply or
                 // live narration so you can immediately shut off playback without ending Voice Mode.
                 .when(voice_phase == crate::voice::VoicePhase::Speaking, |el| {
-                    el.child(
-                        div()
-                            .id("voice-stop-speaking-btn")
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .px(px(10.0))
-                            .py(px(5.0))
+                    if compact {
+                        el.child(
+                            embossed_icon_button(
+                                "voice-stop-speaking-btn",
+                                IconName::VolumeX,
+                                28.0,
+                                13.5,
+                                EmbossedVariant::Tonal,
+                                false,
+                                palette,
+                            )
                             .rounded(px(GestuRadius::PILL))
-                            .bg(argb_to_hsla(palette.secondary_container))
-                            .border_1()
-                            .border_color(argb_alpha(palette.secondary, 0.45))
-                            .hover(|s| s.opacity(0.90))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(argb_to_hsla(palette.on_secondary_container))
                             .on_click(move |_, _, cx| {
                                 c_stop_speak.stop_speaking();
                                 c_stop_speak.resume_voice_listening();
                                 cx.refresh_windows();
-                            })
-                            .child(icon(
-                                IconName::VolumeX,
-                                px(13.0),
-                                argb_to_hsla(palette.on_secondary_container),
-                            ))
-                            .when(!compact, |b| b.child("Stop")),
-                    )
+                            }),
+                        )
+                    } else {
+                        el.child(
+                            embossed_button(
+                                "voice-stop-speaking-btn",
+                                "Stop",
+                                Some(IconName::VolumeX),
+                                EmbossedVariant::Tonal,
+                                palette,
+                                false,
+                            )
+                            .flex_shrink_0()
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .gap(px(5.0))
+                            .rounded(px(GestuRadius::PILL))
+                            .text_size(px(12.0))
+                            .on_click(move |_, _, cx| {
+                                c_stop_speak.stop_speaking();
+                                c_stop_speak.resume_voice_listening();
+                                cx.refresh_windows();
+                            }),
+                        )
+                    }
                 })
                 // One-click barge-in button while speaking or thinking so you can cut Jenny off and
                 // immediately speak your next command or steer the agent.
@@ -3305,90 +3235,87 @@ fn render_voice_card(
                         crate::voice::VoicePhase::Speaking | crate::voice::VoicePhase::Thinking
                     ),
                     |el| {
-                        el.child(
-                            div()
-                                .id("voice-interrupt-btn")
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .px(px(10.0))
-                                .py(px(5.0))
+                        if compact {
+                            el.child(
+                                embossed_icon_button(
+                                    "voice-interrupt-btn",
+                                    IconName::Mic,
+                                    28.0,
+                                    13.5,
+                                    EmbossedVariant::Primary,
+                                    false,
+                                    palette,
+                                )
                                 .rounded(px(GestuRadius::PILL))
-                                .bg(argb_to_hsla(palette.primary_container))
-                                .border_1()
-                                .border_color(argb_alpha(palette.primary, 0.40))
-                                .hover(|s| s.opacity(0.90))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.on_primary_container))
                                 .on_click(move |_, _, cx| {
                                     c_interrupt.interrupt_and_listen();
                                     cx.refresh_windows();
-                                })
-                                .child(icon(
-                                    IconName::Mic,
-                                    px(13.0),
-                                    argb_to_hsla(palette.on_primary_container),
-                                ))
-                                .when(!compact, |b| b.child("Speak")),
-                        )
+                                }),
+                            )
+                        } else {
+                            el.child(
+                                embossed_button(
+                                    "voice-interrupt-btn",
+                                    "Speak",
+                                    Some(IconName::Mic),
+                                    EmbossedVariant::Primary,
+                                    palette,
+                                    false,
+                                )
+                                .flex_shrink_0()
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .gap(px(5.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .text_size(px(12.0))
+                                .on_click(move |_, _, cx| {
+                                    c_interrupt.interrupt_and_listen();
+                                    cx.refresh_windows();
+                                }),
+                            )
+                        }
                     },
                 )
                 // End button
                 .child(
-                    div()
-                        .id("voice-end-btn")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(palette.error_container))
-                        .border_1()
-                        .border_color(argb_alpha(palette.error, 0.40))
-                        .hover(|s| s.opacity(0.90))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_error_container))
-                        .on_click(move |_, _, cx| {
-                            c_end.end_voice_session();
-                            cx.refresh_windows();
-                        })
-                        .child(icon(
-                            IconName::Square,
-                            px(13.0),
-                            argb_to_hsla(palette.on_error_container),
-                        ))
-                        .child("End"),
+                    embossed_button(
+                        "voice-end-btn",
+                        "End",
+                        Some(IconName::Square),
+                        EmbossedVariant::Danger,
+                        palette,
+                        false,
+                    )
+                    .flex_shrink_0()
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .gap(px(5.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .text_size(px(12.0))
+                    .on_click(move |_, _, cx| {
+                        c_end.end_voice_session();
+                        cx.refresh_windows();
+                    }),
                 )
                 // Collapse / Expand toggle so the user can shrink the voice response box
                 // and read along with the full chat output above.
-                .child(
-                    div()
-                        .id("voice-card-collapse-btn")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .py(px(5.0))
+                .child({
+                    let toggle_icon = if collapsed {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    };
+                    if compact {
+                        embossed_icon_button(
+                            "voice-card-collapse-btn",
+                            toggle_icon,
+                            28.0,
+                            13.0,
+                            EmbossedVariant::Neutral,
+                            false,
+                            palette,
+                        )
                         .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .border_1()
-                        .border_color(line)
-                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_highest)))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(argb_to_hsla(palette.on_surface_variant))
                         .on_click(move |_, _, cx| {
                             let prev = c_toggle_btn
                                 .voice_card_collapsed
@@ -3398,17 +3325,32 @@ fn render_voice_card(
                                 .store(!prev, Ordering::Relaxed);
                             cx.refresh_windows();
                         })
-                        .child(icon(
-                            if collapsed {
-                                IconName::ChevronUp
-                            } else {
-                                IconName::ChevronDown
-                            },
-                            px(13.0),
-                            argb_to_hsla(palette.on_surface_variant),
-                        ))
-                        .when(!compact, |b| b.child(if collapsed { "Show" } else { "Hide" })),
-                ),
+                    } else {
+                        embossed_button(
+                            "voice-card-collapse-btn",
+                            if collapsed { "Show" } else { "Hide" },
+                            Some(toggle_icon),
+                            EmbossedVariant::Neutral,
+                            palette,
+                            false,
+                        )
+                        .flex_shrink_0()
+                        .h(px(28.0))
+                        .px(px(9.0))
+                        .gap(px(4.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .text_size(px(11.5))
+                        .on_click(move |_, _, cx| {
+                            let prev = c_toggle_btn
+                                .voice_card_collapsed
+                                .load(Ordering::Relaxed);
+                            c_toggle_btn
+                                .voice_card_collapsed
+                                .store(!prev, Ordering::Relaxed);
+                            cx.refresh_windows();
+                        })
+                    }
+                }),
         )
         .when(!collapsed, |card| {
             let wake = if hands_free { "“Hey Gestu” to wake · " } else { "" };
@@ -3420,17 +3362,17 @@ fn render_voice_card(
                 .text_color(argb_to_hsla(palette.on_surface_variant))
                 .child(format!("{wake}{interrupt}“Stop listening” ends voice · “Stop control” halts PC control")))
         })
-        // Expanded spoken transcript (capped at 136px scrollable so it never obscures the chat)
+        // Expanded spoken transcript (capped at 136px scrollable recessed well so it never obscures the chat)
         .when(!collapsed, |card| {
+            let _ = line;
             card.child(
-                div()
+                recessed_well(palette)
                     .w_full()
                     .min_w_0()
                     .max_h(px(if compact { 48. } else { 136. }))
                     .overflow_y_scrollbar()
-                    .pt(px(6.0))
-                    .border_t_1()
-                    .border_color(line)
+                    .px(px(10.0))
+                    .py(px(8.0))
                     .text_size(px(12.5))
                     .line_height(px(18.0))
                     .text_color(argb_to_hsla(palette.on_background))
@@ -3602,6 +3544,7 @@ fn render_horizon_home(
                             .text_color(argb_to_hsla(palette.on_surface_variant))
                             .child(line),
                     )
+                    .child(div().pt(px(8.0)).child(accent_rule(palette, 56.0)))
                 })
                 .when(setup, |el| {
                     el.child(crate::ui::home::setup_choices(ctrl, palette))
@@ -3649,6 +3592,128 @@ fn format_plan_steps(steps: &[String]) -> String {
     out.join("\n")
 }
 
+/// Embossed warning-tinted header status pill with glowing LED dot, hover lift & active recess.
+fn embossed_warning_status_pill(
+    id: &'static str,
+    lead_icon: Option<IconName>,
+    label: &'static str,
+    palette: &GestuPalette,
+    on_click: impl Fn(&mut gpui_kit::App) + 'static,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let sem = GestuSemantics::for_palette(palette);
+    let dark = palette.dark;
+    let rest_top = lighten_argb(sem.status_warn_container, if dark { 0.12 } else { 0.16 });
+    let rest_bot = darken_argb(sem.status_warn_container, if dark { 0.16 } else { 0.08 });
+    let hover_top = lighten_argb(sem.status_warn_container, if dark { 0.18 } else { 0.24 });
+    let hover_bot = darken_argb(sem.status_warn_container, if dark { 0.10 } else { 0.04 });
+    let active_top = darken_argb(sem.status_warn_container, 0.14);
+    let active_bot = darken_argb(sem.status_warn_container, 0.22);
+    let spec_tint = lighten_argb(sem.status_warn, 0.72);
+    let fg = argb_to_hsla(sem.on_status_warn_container);
+    let rest_border = argb_alpha(sem.status_warn, 0.58);
+    let hover_border = argb_alpha(sem.status_warn, 0.84);
+    let focus_border = argb_to_hsla(palette.primary);
+
+    div()
+        .id(id)
+        .cursor_pointer()
+        .flex_shrink_0()
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded(px(GestuRadius::PILL))
+        .border_1()
+        .border_color(rest_border)
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(argb_to_hsla(rest_top), 0.0),
+            linear_color_stop(argb_to_hsla(rest_bot), 1.0),
+        ))
+        .shadow(vec![
+            BoxShadow::new(
+                px(0.0),
+                px(1.5),
+                argb_alpha(0xFF00_0000, if dark { 0.30 } else { 0.12 }),
+            )
+            .blur_radius(px(4.5)),
+            BoxShadow::new(
+                px(0.0),
+                px(2.0),
+                argb_alpha(spec_tint, if dark { 0.28 } else { 0.65 }),
+            )
+            .blur_radius(px(0.75))
+            .inset(),
+            BoxShadow::new(
+                px(0.0),
+                px(-2.25),
+                argb_alpha(0xFF00_0000, if dark { 0.28 } else { 0.10 }),
+            )
+            .blur_radius(px(1.0))
+            .inset(),
+        ])
+        .hover(move |s| {
+            s.bg(linear_gradient(
+                180.0,
+                linear_color_stop(argb_to_hsla(hover_top), 0.0),
+                linear_color_stop(argb_to_hsla(hover_bot), 1.0),
+            ))
+            .border_color(hover_border)
+            .shadow(vec![
+                BoxShadow::new(
+                    px(0.0),
+                    px(2.5),
+                    argb_alpha(0xFF00_0000, if dark { 0.36 } else { 0.16 }),
+                )
+                .blur_radius(px(6.5)),
+                BoxShadow::new(
+                    px(0.0),
+                    px(2.0),
+                    argb_alpha(spec_tint, if dark { 0.36 } else { 0.78 }),
+                )
+                .blur_radius(px(0.75))
+                .inset(),
+            ])
+        })
+        .active(move |s| {
+            s.bg(linear_gradient(
+                180.0,
+                linear_color_stop(argb_to_hsla(active_top), 0.0),
+                linear_color_stop(argb_to_hsla(active_bot), 1.0),
+            ))
+            .shadow(vec![
+                BoxShadow::new(
+                    px(0.0),
+                    px(2.5),
+                    argb_alpha(0xFF00_0000, if dark { 0.42 } else { 0.22 }),
+                )
+                .blur_radius(px(2.5))
+                .inset(),
+            ])
+        })
+        .focus_visible(move |s| s.border_color(focus_border))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .text_size(px(11.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .on_click(move |_, _, cx| on_click(cx))
+        .child(
+            div()
+                .w(px(6.5))
+                .h(px(6.5))
+                .rounded(px(GestuRadius::PILL))
+                .bg(argb_to_hsla(sem.status_warn))
+                .shadow(vec![
+                    BoxShadow::new(px(0.0), px(0.0), argb_alpha(sem.status_warn, 0.80))
+                        .blur_radius(px(5.0)),
+                ]),
+        )
+        .when_some(lead_icon, |el, ic| el.child(icon(ic, px(11.5), fg)))
+        .child(label)
+        .child(icon(IconName::X, px(11.0), fg))
+}
+
 fn approval_banner(
     id_prefix: &'static str,
     palette: &GestuPalette,
@@ -3669,6 +3734,29 @@ fn approval_banner_with_edit(
     on_deny: impl Fn() + 'static,
     extra_button: Option<gpui_kit::AnyElement>,
 ) -> impl IntoElement {
+    approval_banner_toned(
+        id_prefix,
+        CalloutTone::Accent,
+        palette,
+        title,
+        detail,
+        on_allow,
+        on_deny,
+        extra_button,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn approval_banner_toned(
+    id_prefix: &'static str,
+    tone: CalloutTone,
+    palette: &GestuPalette,
+    title: &str,
+    detail: &str,
+    on_allow: impl Fn() + 'static,
+    on_deny: impl Fn() + 'static,
+    extra_button: Option<gpui_kit::AnyElement>,
+) -> impl IntoElement {
     div()
         .w_full()
         .max_w(px(780.0))
@@ -3676,85 +3764,98 @@ fn approval_banner_with_edit(
         .px(px(24.0))
         .pt(px(12.0))
         .child(
-            div()
+            approval_card_shell(tone, palette)
                 .w_full()
                 .p(px(14.0))
-                .rounded(px(GestuRadius::CARD))
-                .border_1()
-                .border_color(argb_alpha(palette.primary, 0.45))
-                .bg(argb_to_hsla(palette.primary_container))
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
+                .flex_col()
+                .gap(px(10.0))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
+                        .w_full()
                         .flex()
-                        .flex_col()
-                        .gap(px(3.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(section_icon_tile(
+                            match tone {
+                                CalloutTone::Warning | CalloutTone::Error => IconName::ShieldAlert,
+                                _ => IconName::ShieldCheck,
+                            },
+                            30.0,
+                            15.5,
+                            palette,
+                        ))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.on_primary_container))
+                                .text_color(argb_to_hsla(palette.on_background))
                                 .child(title.to_string()),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("{id_prefix}-review")))
-                                .w_full()
-                                .max_h(px(200.0))
-                                .overflow_y_scroll()
-                                .whitespace_normal()
-                                .text_size(px(12.5))
-                                .text_color(argb_to_hsla(palette.on_primary_container))
-                                .child(detail.to_string()),
                         ),
                 )
                 .child(
+                    recessed_well(palette)
+                        .id(SharedString::from(format!("{id_prefix}-review")))
+                        .w_full()
+                        .max_h(px(200.0))
+                        .overflow_y_scroll()
+                        .px(px(11.0))
+                        .py(px(8.0))
+                        .whitespace_normal()
+                        .text_size(px(12.5))
+                        .line_height(px(18.0))
+                        .text_color(argb_to_hsla(palette.on_background))
+                        .child(detail.to_string()),
+                )
+                .child(
                     div()
-                        .flex_shrink_0()
+                        .w_full()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_end()
                         .gap(px(8.0))
                         .child(
-                            div()
-                                .id(SharedString::from(format!("{id_prefix}-allow")))
-                                .cursor_pointer()
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(GestuRadius::SMALL))
-                                .bg(argb_to_hsla(palette.primary))
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.on_primary))
-                                .on_click(move |_, _, cx| {
-                                    on_allow();
-                                    cx.refresh_windows();
-                                })
-                                .child("Allow"),
+                            embossed_button(
+                                SharedString::from(format!("{id_prefix}-allow")),
+                                "Allow",
+                                Some(IconName::Check),
+                                EmbossedVariant::Primary,
+                                palette,
+                                false,
+                            )
+                            .h(px(30.0))
+                            .px(px(12.0))
+                            .rounded(px(GestuRadius::CONTROL))
+                            .text_size(px(12.0))
+                            .on_click(move |_, _, cx| {
+                                on_allow();
+                                cx.refresh_windows();
+                            }),
                         )
+                        .when_some(extra_button, |el, btn| el.child(btn))
                         .child(
-                            div()
-                                .id(SharedString::from(format!("{id_prefix}-deny")))
-                                .cursor_pointer()
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(GestuRadius::SMALL))
-                                .bg(argb_to_hsla(palette.error_container))
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(argb_to_hsla(palette.on_error_container))
-                                .on_click(move |_, _, cx| {
-                                    on_deny();
-                                    cx.refresh_windows();
-                                })
-                                .child("Deny"),
-                        )
-                        .when_some(extra_button, |el, btn| el.child(btn)),
+                            embossed_button(
+                                SharedString::from(format!("{id_prefix}-deny")),
+                                "Deny",
+                                Some(IconName::X),
+                                EmbossedVariant::Danger,
+                                palette,
+                                false,
+                            )
+                            .h(px(30.0))
+                            .px(px(12.0))
+                            .rounded(px(GestuRadius::CONTROL))
+                            .text_size(px(12.0))
+                            .on_click(move |_, _, cx| {
+                                on_deny();
+                                cx.refresh_windows();
+                            }),
+                        ),
                 ),
         )
 }
@@ -4320,13 +4421,10 @@ fn render_message_bubble(
                 .flex_row()
                 .justify_end()
                 .child(
-                    div()
+                    card_plate(palette)
                         .w_full()
                         .max_w(px(600.0))
                         .p(px(14.0))
-                        .rounded(px(GestuRadius::CARD))
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .border_1()
                         .border_color(argb_to_hsla(palette.secondary))
                         .flex()
                         .flex_col()
@@ -4337,39 +4435,47 @@ fn render_message_bubble(
                                 .text_color(argb_to_hsla(palette.on_surface_variant))
                                 .child("Edit message (replaces replies below)"),
                         )
-                        .child(Input::new(edit_input).appearance(false).bordered(false))
+                        .child(
+                            recessed_well(palette)
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .child(Input::new(edit_input).appearance(false).bordered(false)),
+                        )
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .justify_end()
-                                .gap(px(6.0))
+                                .gap(px(8.0))
                                 .child(
-                                    div()
-                                        .id("edit-msg-cancel")
-                                        .cursor_pointer()
-                                        .px(px(10.0))
-                                        .py(px(5.0))
-                                        .rounded(px(GestuRadius::SMALL))
-                                        .text_size(px(12.0))
-                                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                                        .hover(|s| s.bg(argb_alpha(palette.on_background, 0.06)))
-                                        .on_click(move |_, _, cx| on_cancel(cx))
-                                        .child("Cancel"),
+                                    embossed_button(
+                                        "edit-msg-cancel",
+                                        "Cancel",
+                                        None,
+                                        EmbossedVariant::Neutral,
+                                        palette,
+                                        false,
+                                    )
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(GestuRadius::SMALL))
+                                    .text_size(px(12.0))
+                                    .on_click(move |_, _, cx| on_cancel(cx)),
                                 )
                                 .child(
-                                    div()
-                                        .id("edit-msg-save")
-                                        .cursor_pointer()
-                                        .px(px(12.0))
-                                        .py(px(5.0))
-                                        .rounded(px(GestuRadius::SMALL))
-                                        .bg(argb_to_hsla(palette.primary))
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(argb_to_hsla(palette.on_primary))
-                                        .on_click(move |_, _, cx| on_commit(cx))
-                                        .child("Save & Resend"),
+                                    embossed_button(
+                                        "edit-msg-save",
+                                        "Save & Resend",
+                                        Some(IconName::Check),
+                                        EmbossedVariant::Primary,
+                                        palette,
+                                        false,
+                                    )
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(GestuRadius::SMALL))
+                                    .text_size(px(12.0))
+                                    .on_click(move |_, _, cx| on_commit(cx)),
                                 ),
                         ),
                 )
@@ -4643,13 +4749,9 @@ fn render_message_bubble(
                 );
             })
             .child(
-                div()
+                approval_card_shell(CalloutTone::Error, palette)
                     .w_full()
                     .p(px(16.0))
-                    .rounded(px(GestuRadius::CARD))
-                    .bg(argb_alpha(palette.error_container, 0.55))
-                    .border_1()
-                    .border_color(argb_alpha(palette.error, 0.45))
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
@@ -4667,7 +4769,7 @@ fn render_message_bubble(
                                     .rounded(px(10.0))
                                     .bg(argb_alpha(palette.error, 0.16))
                                     .border_1()
-                                    .border_color(argb_alpha(palette.error, 0.32))
+                                    .border_color(argb_alpha(palette.error, 0.36))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -4681,7 +4783,7 @@ fn render_message_bubble(
                                 div()
                                     .text_size(px(14.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(argb_to_hsla(palette.on_error_container))
+                                    .text_color(argb_to_hsla(palette.on_background))
                                     .child(if is_model_unconfigured {
                                         "No model service configured"
                                     } else {
@@ -4690,10 +4792,12 @@ fn render_message_bubble(
                             ),
                     )
                     .child(
-                        div()
+                        recessed_well(palette)
+                            .px(px(11.0))
+                            .py(px(8.0))
                             .text_size(px(13.0))
                             .line_height(px(19.5))
-                            .text_color(argb_to_hsla(palette.on_error_container))
+                            .text_color(argb_to_hsla(palette.on_background))
                             .child(err_text_el),
                     )
                     .child(
@@ -4705,98 +4809,68 @@ fn render_message_bubble(
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("err-choose-model-{msg_id}")))
-                                    .cursor_pointer()
-                                    .px(px(13.0))
-                                    .py(px(6.0))
-                                    .rounded(px(GestuRadius::PILL))
-                                    .bg(argb_to_hsla(palette.primary))
-                                    .hover(|s| s.opacity(0.90))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(argb_to_hsla(palette.on_primary))
-                                    .on_click(move |_, _, cx| {
-                                        ctrl_pick_model
-                                            .set_composer_menu(Some(ComposerMenu::Model));
-                                        cx.refresh_windows();
-                                    })
-                                    .child(icon(
-                                        IconName::Sparkles,
-                                        px(13.0),
-                                        argb_to_hsla(palette.on_primary),
-                                    ))
-                                    .child("Choose a model"),
+                                embossed_button(
+                                    SharedString::from(format!("err-choose-model-{msg_id}")),
+                                    "Choose a model",
+                                    Some(IconName::Sparkles),
+                                    EmbossedVariant::Primary,
+                                    palette,
+                                    false,
+                                )
+                                .h(px(30.0))
+                                .px(px(13.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .text_size(px(12.0))
+                                .on_click(move |_, _, cx| {
+                                    ctrl_pick_model
+                                        .set_composer_menu(Some(ComposerMenu::Model));
+                                    cx.refresh_windows();
+                                }),
                             )
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("err-open-settings-{msg_id}")))
-                                    .cursor_pointer()
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(GestuRadius::PILL))
-                                    .bg(argb_to_hsla(palette.surface_container))
-                                    .border_1()
-                                    .border_color(argb_to_hsla(palette.outline_variant))
-                                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(argb_to_hsla(palette.on_background))
-                                    .on_click(move |_, _, cx| {
-                                        let target_sec = if ctrl_open_settings.active_is_local() {
-                                            SettingsSection::LocalAi
-                                        } else {
-                                            SettingsSection::Services
-                                        };
-                                        *write_recover(
-                                            &ctrl_open_settings.active_settings_section,
-                                        ) = target_sec;
-                                        *write_recover(&ctrl_open_settings.active_route) =
-                                            AppRoute::Settings;
-                                        cx.refresh_windows();
-                                    })
-                                    .child(icon(
-                                        IconName::Settings2,
-                                        px(13.0),
-                                        argb_to_hsla(palette.on_surface_variant),
-                                    ))
-                                    .child("Open Settings"),
+                                embossed_button(
+                                    SharedString::from(format!("err-open-settings-{msg_id}")),
+                                    "Open Settings",
+                                    Some(IconName::Settings2),
+                                    EmbossedVariant::Neutral,
+                                    palette,
+                                    false,
+                                )
+                                .h(px(30.0))
+                                .px(px(12.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .text_size(px(12.0))
+                                .on_click(move |_, _, cx| {
+                                    let target_sec = if ctrl_open_settings.active_is_local() {
+                                        SettingsSection::LocalAi
+                                    } else {
+                                        SettingsSection::Services
+                                    };
+                                    *write_recover(
+                                        &ctrl_open_settings.active_settings_section,
+                                    ) = target_sec;
+                                    *write_recover(&ctrl_open_settings.active_route) =
+                                        AppRoute::Settings;
+                                    cx.refresh_windows();
+                                }),
                             )
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("act-retry-{msg_id}")))
-                                    .cursor_pointer()
-                                    .px(px(11.0))
-                                    .py(px(6.0))
-                                    .rounded(px(GestuRadius::PILL))
-                                    .bg(argb_to_hsla(palette.surface_container))
-                                    .border_1()
-                                    .border_color(argb_to_hsla(palette.outline_variant))
-                                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(12.0))
-                                    .text_color(argb_to_hsla(palette.on_surface_variant))
-                                    .on_click(move |_, _, cx| {
-                                        ctrl_err_retry.retry_failed_message(msg_index);
-                                        cx.refresh_windows();
-                                    })
-                                    .child(icon(
-                                        IconName::RotateCcw,
-                                        px(12.5),
-                                        argb_to_hsla(palette.on_surface_variant),
-                                    ))
-                                    .child("Retry"),
+                                embossed_button(
+                                    SharedString::from(format!("act-retry-{msg_id}")),
+                                    "Retry",
+                                    Some(IconName::RotateCcw),
+                                    EmbossedVariant::Neutral,
+                                    palette,
+                                    false,
+                                )
+                                .h(px(30.0))
+                                .px(px(11.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .text_size(px(12.0))
+                                .on_click(move |_, _, cx| {
+                                    ctrl_err_retry.retry_failed_message(msg_index);
+                                    cx.refresh_windows();
+                                }),
                             ),
                     ),
             )
@@ -5295,7 +5369,6 @@ fn render_created_file_card(
     palette: &GestuPalette,
     on_file_ctx: FileContextMenuCallback,
 ) -> impl IntoElement {
-    let line = hairline(palette);
     let file_name = Path::new(&cf.path)
         .file_name()
         .and_then(|n| n.to_str())
@@ -5305,13 +5378,10 @@ fn render_created_file_card(
     let path_reveal = cf.path.clone();
     let path_ctx = cf.path.clone();
 
-    div()
+    card_plate(palette)
         .px(px(12.0))
         .py(px(8.0))
         .rounded(px(GestuRadius::CHIP))
-        .border_1()
-        .border_color(line)
-        .bg(argb_to_hsla(palette.surface_container))
         .flex()
         .flex_row()
         .items_center()
@@ -5320,11 +5390,7 @@ fn render_created_file_card(
             cx.stop_propagation();
             on_file_ctx(ev.position, PathBuf::from(&path_ctx), window, cx);
         })
-        .child(icon(
-            IconName::FileText,
-            px(16.0),
-            argb_to_hsla(palette.primary),
-        ))
+        .child(section_icon_tile(IconName::FileText, 30.0, 15.0, palette))
         .child(
             div()
                 .flex()
@@ -5346,37 +5412,38 @@ fn render_created_file_card(
                 ),
         )
         .child(
-            div()
-                .id(SharedString::from(format!("{id_prefix}-open")))
-                .cursor_pointer()
-                .px(px(9.0))
-                .py(px(4.0))
-                .rounded(px(GestuRadius::SNUG))
-                .bg(argb_to_hsla(palette.primary_container))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(argb_to_hsla(palette.on_primary_container))
-                .on_click(move |_, _, _| {
-                    let _ = open_path_default(&path_open);
-                })
-                .child("Open"),
+            embossed_button(
+                SharedString::from(format!("{id_prefix}-open")),
+                "Open",
+                None,
+                EmbossedVariant::Tonal,
+                palette,
+                false,
+            )
+            .h(px(26.0))
+            .px(px(10.0))
+            .rounded(px(GestuRadius::SNUG))
+            .text_size(px(11.5))
+            .on_click(move |_, _, _| {
+                let _ = open_path_default(&path_open);
+            }),
         )
         .child(
-            div()
-                .id(SharedString::from(format!("{id_prefix}-reveal")))
-                .cursor_pointer()
-                .px(px(9.0))
-                .py(px(4.0))
-                .rounded(px(GestuRadius::SNUG))
-                .bg(argb_to_hsla(palette.surface_container_high))
-                .border_1()
-                .border_color(line)
-                .text_size(px(11.5))
-                .text_color(argb_to_hsla(palette.on_surface_variant))
-                .on_click(move |_, _, _| {
-                    let _ = reveal_in_explorer(&path_reveal);
-                })
-                .child("Reveal"),
+            embossed_button(
+                SharedString::from(format!("{id_prefix}-reveal")),
+                "Reveal",
+                None,
+                EmbossedVariant::Neutral,
+                palette,
+                false,
+            )
+            .h(px(26.0))
+            .px(px(10.0))
+            .rounded(px(GestuRadius::SNUG))
+            .text_size(px(11.5))
+            .on_click(move |_, _, _| {
+                let _ = reveal_in_explorer(&path_reveal);
+            }),
         )
 }
 
@@ -5395,29 +5462,24 @@ fn msg_icon_action_btn(
     palette: &GestuPalette,
     on_click: impl Fn(&mut Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
-    div()
+    let base = div()
         .id(id)
-        .cursor_pointer()
-        .px(px(7.0))
+        .px(px(8.0))
         .py(px(4.0))
         .rounded(px(GestuRadius::SNUG))
-        .hover(|s| {
-            s.bg(argb_alpha(palette.on_background, 0.07))
-                .text_color(argb_to_hsla(palette.on_background))
-        })
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(5.0))
         .text_size(px(GestuTypeScale::SMALL))
-        .text_color(argb_to_hsla(palette.on_surface_variant))
         .on_click(move |_, window, cx| on_click(window, cx))
         .child(icon(
             glyph,
             px(12.5),
-            argb_alpha(palette.on_surface_variant, 0.78),
+            argb_alpha(palette.on_surface_variant, 0.82),
         ))
-        .child(label)
+        .child(label);
+    style_embossed_surface(base, EmbossedVariant::Ghost, palette, false)
 }
 
 #[cfg(test)]

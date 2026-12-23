@@ -2,8 +2,12 @@
 use super::composer::icon_button;
 use crate::icons::{IconName, icon};
 use crate::state::AppController;
-use crate::theme::{GestuPalette, argb_to_hsla, hairline};
+use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::turn_runtime::read_recover;
+use crate::ui::tokens::{
+    CalloutTone, EmbossedVariant, GestuRadius, bar_hairline, callout_box, card_plate,
+    embossed_button, hero_card_plate, section_icon_tile, style_embossed_surface,
+};
 use gestu_tools::subagent::SubagentManager;
 use gpui_kit::{
     AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -45,29 +49,37 @@ pub fn toggle_button(
     open: bool,
 ) -> AnyElement {
     let c = ctrl.clone();
-    div()
+    let variant = if open {
+        EmbossedVariant::Tonal
+    } else {
+        EmbossedVariant::Neutral
+    };
+    let base = div()
         .id("toggle-subagents")
-        .cursor_pointer()
         .flex_shrink_0()
         .flex()
         .items_center()
         .h(px(32.))
-        .px(px(9.))
-        .gap(px(5.))
-        .rounded(px(16.))
-        .border_1()
-        .border_color(hairline(p))
+        .px(px(10.))
+        .gap(px(6.))
+        .rounded(px(GestuRadius::PILL))
         .text_size(px(12.))
-        .text_color(argb_to_hsla(p.on_background))
-        .when(open, |b| b.bg(argb_to_hsla(p.secondary_container)))
-        .hover(|s| s.bg(argb_to_hsla(p.surface_container_high)))
+        .font_weight(FontWeight::MEDIUM)
         .on_click(move |_, _, cx| {
             show(&c, !open);
             cx.refresh_windows()
         })
-        .child(icon(IconName::Bot, px(16.), argb_to_hsla(p.primary)))
-        .when(label, |b| b.child("Agents"))
-        .into_any_element()
+        .child(icon(
+            IconName::Bot,
+            px(15.),
+            argb_to_hsla(if open {
+                p.on_secondary_container
+            } else {
+                p.primary
+            }),
+        ))
+        .when(label, |b| b.child("Agents"));
+    style_embossed_surface(base, variant, p, false).into_any_element()
 }
 
 pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElement {
@@ -94,8 +106,13 @@ pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElem
         .gap(px(10.))
         .p(px(12.));
     if rows.is_empty() {
-        list=list.child(div().pt(px(10.)).text_size(px(13.)).text_color(argb_to_hsla(p.on_surface_variant))
-            .child("No subagents in this chat yet. Ask Gestu to delegate a task. Results from this session will appear here."));
+        list = list.child(callout_box(
+            CalloutTone::Info,
+            Some(IconName::Bot),
+            Some("No subagents yet"),
+            "Ask Gestu to delegate a task. Live worker progress and results from this session will appear here.",
+            p,
+        ));
     }
     for row in rows {
         let id = row["agent_id"].as_str().unwrap_or_default().to_owned();
@@ -128,7 +145,7 @@ pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElem
             if n == 1 { "" } else { "s" }
         );
         list = list.child(
-            div()
+            card_plate(p)
                 .w_full()
                 .min_w_0()
                 .flex_shrink_0()
@@ -136,10 +153,6 @@ pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElem
                 .flex_col()
                 .gap(px(6.))
                 .p(px(12.))
-                .bg(argb_to_hsla(p.surface_container))
-                .rounded(px(12.))
-                .border_1()
-                .border_color(hairline(p))
                 .child(
                     div()
                         .flex()
@@ -155,19 +168,27 @@ pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElem
                         )
                         .when(live, |e| {
                             e.child(
-                                div()
-                                    .id(SharedString::from(format!("stop-worker-{id}")))
-                                    .cursor_pointer()
-                                    .text_color(argb_to_hsla(p.error))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = SubagentManager::global().kill(
-                                            &id,
-                                            false,
-                                            &stop.data_dir,
-                                        );
-                                        cx.refresh_windows();
-                                    })
-                                    .child("Stop"),
+                                embossed_button(
+                                    SharedString::from(format!("stop-worker-{id}")),
+                                    "Stop",
+                                    Some(IconName::Square),
+                                    EmbossedVariant::Danger,
+                                    p,
+                                    false,
+                                )
+                                .h(px(24.))
+                                .px(px(8.))
+                                .gap(px(4.))
+                                .rounded(px(GestuRadius::SMALL))
+                                .text_size(px(11.5))
+                                .on_click(move |_, _, cx| {
+                                    let _ = SubagentManager::global().kill(
+                                        &id,
+                                        false,
+                                        &stop.data_dir,
+                                    );
+                                    cx.refresh_windows();
+                                }),
                             )
                         }),
                 )
@@ -199,54 +220,137 @@ pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElem
         .child(
             div()
                 .flex()
+                .flex_col()
                 .flex_shrink_0()
-                .items_center()
-                .h(px(52.))
-                .px(px(12.))
-                .gap(px(8.))
-                .child(icon(IconName::Bot, px(17.), argb_to_hsla(p.primary)))
                 .child(
                     div()
-                        .flex_1()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Agents"),
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .h(px(52.))
+                        .px(px(12.))
+                        .gap(px(8.))
+                        .child(section_icon_tile(IconName::Bot, 28.0, 15.0, p))
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Agents"),
+                        )
+                        .when(running > 0, |el| {
+                            el.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(GestuRadius::PILL))
+                                    .bg(argb_alpha(p.primary, 0.14))
+                                    .border_1()
+                                    .border_color(argb_alpha(p.primary, 0.35))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(argb_to_hsla(p.primary))
+                                    .child(format!("{running} running")),
+                            )
+                        })
+                        .child(icon_button(
+                            "close-subagents",
+                            IconName::X,
+                            p,
+                            false,
+                            move |_, cx| {
+                                show(&c, false);
+                                cx.refresh_windows();
+                            },
+                        )),
                 )
-                .when(running > 0, |el| el.child(format!("{running} running")))
-                .child(icon_button(
-                    "close-subagents",
-                    IconName::X,
-                    p,
-                    false,
-                    move |_, cx| {
-                        show(&c, false);
-                        cx.refresh_windows();
-                    },
-                )),
+                .child(bar_hairline(p)),
         )
-        .child(div().p(px(12.)).flex().flex_col().gap(px(7.)).flex_shrink_0()
-            .border_b_1().border_color(hairline(p))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Main Chat coordinates"))
-            .child(if !available { "Enable agent tools in Settings to delegate work." }
-                else if automatic { "Chat can split complex requests across agents. Each agent uses additional inference." }
-                else { "Ask Chat to delegate work, or allow it to decide for this conversation." })
-            .when(available, |el| el.child(
-                div().id("agent-mode").cursor_pointer().rounded(px(8.)).p(px(8.))
-                    .bg(argb_to_hsla(if automatic {p.secondary_container} else {p.surface_container_high}))
-                    .on_click(move |_,_,cx| {
-                        rt.coordinate_agents.store(!automatic, Ordering::Relaxed);
-                        cx.refresh_windows();
-                    })
-                    .child(if automatic { "Automatic delegation  ·  On" } else { "Automatic delegation  ·  Off" })
-            ))
-            .when(available && has_workers, |el| el.child(
-                div().id("collect-agents").cursor_pointer().text_color(argb_to_hsla(p.primary))
-                    .on_click(move |_,_,cx| {
-                        if *read_recover(&gather.current_conversation_id) == cid {
-                            gather.send_user_message("Collect the latest results from this chat’s agents. Summarize the outcome, changed files and outstanding work here. Do not start new agents.".into());
-                        }
-                        cx.refresh_windows();
-                    }).child("Summarize results in Chat")
-            )))
+        .child(
+            div()
+                .p(px(12.))
+                .pb(px(6.))
+                .flex_shrink_0()
+                .child(
+                    hero_card_plate(p)
+                        .w_full()
+                        .p(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Main Chat coordinates"),
+                        )
+                        .child(if !available {
+                            callout_box(
+                                CalloutTone::Warning,
+                                Some(IconName::Settings2),
+                                None,
+                                "Enable agent tools in Settings to delegate work.",
+                                p,
+                            )
+                            .into_any_element()
+                        } else {
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(17.5))
+                                .text_color(argb_to_hsla(p.on_surface_variant))
+                                .child(if automatic {
+                                    "Chat can split complex requests across agents. Each agent uses additional inference."
+                                } else {
+                                    "Ask Chat to delegate work, or allow it to decide for this conversation."
+                                })
+                                .into_any_element()
+                        })
+                        .when(available, |el| {
+                            el.child(
+                                embossed_button(
+                                    "agent-mode",
+                                    if automatic {
+                                        "Automatic delegation · On"
+                                    } else {
+                                        "Automatic delegation · Off"
+                                    },
+                                    Some(IconName::Sparkles),
+                                    if automatic {
+                                        EmbossedVariant::Tonal
+                                    } else {
+                                        EmbossedVariant::Neutral
+                                    },
+                                    p,
+                                    false,
+                                )
+                                .w_full()
+                                .h(px(32.))
+                                .on_click(move |_, _, cx| {
+                                    rt.coordinate_agents.store(!automatic, Ordering::Relaxed);
+                                    cx.refresh_windows();
+                                }),
+                            )
+                        })
+                        .when(available && has_workers, |el| {
+                            el.child(
+                                embossed_button(
+                                    "collect-agents",
+                                    "Summarize results in Chat",
+                                    Some(IconName::MessageSquare),
+                                    EmbossedVariant::Primary,
+                                    p,
+                                    false,
+                                )
+                                .w_full()
+                                .h(px(32.))
+                                .on_click(move |_, _, cx| {
+                                    if *read_recover(&gather.current_conversation_id) == cid {
+                                        gather.send_user_message("Collect the latest results from this chat’s agents. Summarize the outcome, changed files and outstanding work here. Do not start new agents.".into());
+                                    }
+                                    cx.refresh_windows();
+                                }),
+                            )
+                        }),
+                ),
+        )
         .child(list)
         .into_any_element()
 }

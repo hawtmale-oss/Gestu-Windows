@@ -50,7 +50,10 @@ use crate::ui::survey::{
     SurveyUiState, render_survey_overlay, survey_note_placeholder,
 };
 use crate::ui::today::{render_today, render_today_drawer};
-use crate::ui::tokens::{GestuRadius, GestuSpacing, bar_hairline};
+use crate::ui::tokens::{
+    CalloutTone, EmbossedVariant, GestuRadius, GestuSemantics, GestuSpacing, bar_hairline,
+    callout_shell, card_plate, embossed_button, modal_backdrop, recessed_well,
+};
 
 type EditingSlot = Arc<Mutex<Option<(usize, Entity<InputState>)>>>;
 type RenamingSlot = Arc<Mutex<Option<(String, Entity<InputState>)>>>;
@@ -2033,6 +2036,7 @@ impl Render for GestuShell {
                     &sidebar_search,
                     &new_folder_input,
                     folders_expanded,
+                    help_open_snapshot,
                     renaming_snapshot.as_ref(),
                     &sidebar_callbacks,
                     cx,
@@ -2154,33 +2158,19 @@ impl Render for GestuShell {
                             .justify_between()
                             .gap(px(GestuSpacing::MD))
                             .child(
-                                div()
-                                    .id("settings-back-to-chat")
-                                    .cursor_pointer()
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(GestuRadius::SMALL))
-                                    .bg(argb_to_hsla(palette.secondary_container))
-                                    .border_1()
-                                    .border_color(argb_alpha(palette.secondary, 0.45))
-                                    .hover(|s| s.opacity(0.90))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(argb_to_hsla(palette.on_secondary_container))
-                                    .on_click(move |_, _, app| {
-                                        *write_recover(&ctrl_back.active_route) = AppRoute::Chat;
-                                        app.refresh_windows();
-                                    })
-                                    .child(icon(
-                                        IconName::ArrowLeft,
-                                        px(14.0),
-                                        argb_to_hsla(palette.on_secondary_container),
-                                    ))
-                                    .child("Back to Chat"),
+                                embossed_button(
+                                    "settings-back-to-chat",
+                                    "Back to Chat",
+                                    Some(IconName::ArrowLeft),
+                                    EmbossedVariant::Tonal,
+                                    &palette,
+                                    false,
+                                )
+                                .h(px(32.0))
+                                .on_click(move |_, _, app| {
+                                    *write_recover(&ctrl_back.active_route) = AppRoute::Chat;
+                                    app.refresh_windows();
+                                }),
                             )
                             .child(if win_width_px < 560.0 {
                                 crate::ui::composer::settings_overflow_button(&ctrl, &palette)
@@ -2400,12 +2390,8 @@ impl Render for GestuShell {
         let lb_slot_close = self.lightbox_image.clone();
         let lb_slot_close_btn = self.lightbox_image.clone();
         let lightbox_el = lightbox_snapshot.map(|(label, img_h)| {
-            let line = hairline(&palette);
-            div()
+            modal_backdrop(&palette)
                 .id("lightbox-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(argb_alpha(0xFF00_0000, 0.78))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2415,14 +2401,11 @@ impl Render for GestuShell {
                     app.refresh_windows();
                 })
                 .child(
-                    div()
+                    card_plate(&palette)
                         .id("lightbox-card")
                         .max_w(px(900.0))
                         .max_h(px(700.0))
-                        .rounded(px(14.0))
-                        .border_1()
-                        .border_color(line)
-                        .bg(argb_to_hsla(palette.surface_container))
+                        .rounded(px(GestuRadius::CARD))
                         .overflow_hidden()
                         .flex()
                         .flex_col()
@@ -2433,8 +2416,6 @@ impl Render for GestuShell {
                             div()
                                 .px(px(14.0))
                                 .py(px(10.0))
-                                .border_b_1()
-                                .border_color(line)
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -2448,22 +2429,24 @@ impl Render for GestuShell {
                                         .child(label),
                                 )
                                 .child(
-                                    div()
-                                        .id("lightbox-close-btn")
-                                        .cursor_pointer()
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
-                                        .bg(argb_to_hsla(palette.surface_container_high))
-                                        .text_size(px(12.0))
-                                        .text_color(argb_to_hsla(palette.on_background))
-                                        .on_click(move |_, _, app| {
-                                            *lock_recover(&lb_slot_close_btn) = None;
-                                            app.refresh_windows();
-                                        })
-                                        .child("Close (Esc)"),
+                                    embossed_button(
+                                        "lightbox-close-btn",
+                                        "Close (Esc)",
+                                        Some(IconName::X),
+                                        EmbossedVariant::Neutral,
+                                        &palette,
+                                        false,
+                                    )
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .text_size(px(12.0))
+                                    .on_click(move |_, _, app| {
+                                        *lock_recover(&lb_slot_close_btn) = None;
+                                        app.refresh_windows();
+                                    }),
                                 ),
                         )
+                        .child(bar_hairline(&palette))
                         .child(
                             div()
                                 .p(px(12.0))
@@ -3284,7 +3267,7 @@ fn render_quota_lockout_modal(
     palette: &GestuPalette,
     ctrl: &Arc<AppController>,
 ) -> impl IntoElement {
-    let line = hairline(palette);
+    let sem = GestuSemantics::for_palette(palette);
     let title = if info.is_free_tier {
         "Gestu Cloud limit reached"
     } else {
@@ -3300,11 +3283,8 @@ fn render_quota_lockout_modal(
     let ctrl_dismiss_btn = ctrl.clone();
     let ctrl_settings = ctrl.clone();
 
-    div()
+    modal_backdrop(palette)
         .id("quota-modal-backdrop")
-        .absolute()
-        .inset_0()
-        .bg(argb_alpha(0xFF00_0000, 0.68))
         .flex()
         .items_center()
         .justify_center()
@@ -3314,24 +3294,49 @@ fn render_quota_lockout_modal(
             app.refresh_windows();
         })
         .child(
-            div()
+            callout_shell(CalloutTone::Warning, palette)
                 .id("quota-modal-card")
                 .w(px(460.0))
                 .p(px(20.0))
-                .rounded(px(16.0))
-                .border_1()
-                .border_color(argb_alpha(palette.primary, 0.45))
-                .bg(argb_to_hsla(palette.surface_container))
+                .rounded(px(GestuRadius::CARD))
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
                 .on_click(|_, _, app| app.stop_propagation())
                 .child(
                     div()
-                        .text_size(px(16.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_background))
-                        .child(title),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .w(px(32.0))
+                                .h(px(32.0))
+                                .flex_shrink_0()
+                                .rounded(px(GestuRadius::CONTROL))
+                                .bg(argb_alpha(
+                                    sem.status_warn,
+                                    if palette.dark { 0.20 } else { 0.16 },
+                                ))
+                                .border_1()
+                                .border_color(argb_alpha(sem.status_warn, 0.44))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(
+                                    IconName::TriangleAlert,
+                                    px(16.0),
+                                    argb_to_hsla(sem.status_warn),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(16.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(palette.on_background))
+                                .child(title),
+                        ),
                 )
                 .child(
                     div()
@@ -3342,10 +3347,12 @@ fn render_quota_lockout_modal(
                 )
                 .when_some(reset_text, |el, rt| {
                     el.child(
-                        div()
+                        recessed_well(palette)
+                            .px(px(10.0))
+                            .py(px(6.0))
                             .font_family("JetBrains Mono")
                             .text_size(px(11.5))
-                            .text_color(argb_to_hsla(palette.primary))
+                            .text_color(argb_to_hsla(sem.status_warn))
                             .child(rt),
                     )
                 })
@@ -3357,42 +3364,35 @@ fn render_quota_lockout_modal(
                         .justify_end()
                         .gap(px(8.0))
                         .child(
-                            div()
-                                .id("quota-dismiss-btn")
-                                .cursor_pointer()
-                                .px(px(12.0))
-                                .py(px(7.0))
-                                .rounded(px(9.0))
-                                .border_1()
-                                .border_color(line)
-                                .text_size(px(12.5))
-                                .text_color(argb_to_hsla(palette.on_surface_variant))
-                                .on_click(move |_, _, app| {
-                                    ctrl_dismiss_btn.dismiss_quota_lockout();
-                                    app.refresh_windows();
-                                })
-                                .child("Dismiss"),
+                            embossed_button(
+                                "quota-dismiss-btn",
+                                "Dismiss",
+                                None,
+                                EmbossedVariant::Neutral,
+                                palette,
+                                false,
+                            )
+                            .on_click(move |_, _, app| {
+                                ctrl_dismiss_btn.dismiss_quota_lockout();
+                                app.refresh_windows();
+                            }),
                         )
                         .child(
-                            div()
-                                .id("quota-open-settings-btn")
-                                .cursor_pointer()
-                                .px(px(14.0))
-                                .py(px(7.0))
-                                .rounded(px(9.0))
-                                .bg(argb_to_hsla(palette.primary))
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.on_primary))
-                                .on_click(move |_, _, app| {
-                                    ctrl_settings.dismiss_quota_lockout();
-                                    *write_recover(&ctrl_settings.active_settings_section) =
-                                        SettingsSection::Services;
-                                    *write_recover(&ctrl_settings.active_route) =
-                                        AppRoute::Settings;
-                                    app.refresh_windows();
-                                })
-                                .child("Use Another Model"),
+                            embossed_button(
+                                "quota-open-settings-btn",
+                                "Use Another Model",
+                                Some(IconName::Settings2),
+                                EmbossedVariant::Primary,
+                                palette,
+                                false,
+                            )
+                            .on_click(move |_, _, app| {
+                                ctrl_settings.dismiss_quota_lockout();
+                                *write_recover(&ctrl_settings.active_settings_section) =
+                                    SettingsSection::Services;
+                                *write_recover(&ctrl_settings.active_route) = AppRoute::Settings;
+                                app.refresh_windows();
+                            }),
                         ),
                 ),
         )
@@ -3417,17 +3417,14 @@ fn render_context_menu_overlay(
     let dismiss_bg = menu_slot.clone();
     let dismiss_right = menu_slot.clone();
 
-    let mut card = div()
+    let mut card = card_plate(palette)
         .id("ctx-menu-card")
         .absolute()
         .left(px(left_px))
         .top(px(top_px))
         .w(px(210.0))
         .p(px(5.0))
-        .rounded(px(10.0))
-        .bg(argb_to_hsla(palette.surface_container_high))
-        .border_1()
-        .border_color(line)
+        .rounded(px(GestuRadius::CONTROL))
         .flex()
         .flex_col()
         .gap(px(2.0))
@@ -3777,25 +3774,11 @@ fn settings_topbar_link(
     palette: &GestuPalette,
     on_press: impl Fn(&mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(GestuRadius::SMALL))
-        .bg(argb_to_hsla(palette.surface_container))
-        .border_1()
-        .border_color(hairline(palette))
-        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
+    embossed_button(id, label, Some(ic), EmbossedVariant::Neutral, palette, false)
+        .h(px(32.0))
+        .px(px(11.0))
         .text_size(px(12.0))
-        .text_color(argb_to_hsla(palette.on_surface_variant))
         .on_click(move |_, _, app| on_press(app))
-        .child(icon(ic, px(13.0), argb_to_hsla(palette.on_surface_variant)))
-        .child(label)
 }
 
 #[cfg(test)]

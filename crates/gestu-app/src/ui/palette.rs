@@ -16,13 +16,17 @@ use std::sync::Arc;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
-    AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use crate::icons::{IconName, icon};
 use crate::state::AppRoute;
-use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
-use crate::ui::tokens::{GestuRadius, GestuSpacing};
+use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla};
+use crate::ui::tokens::{
+    EmbossedVariant, GestuRadius, GestuSpacing, bar_hairline, card_plate, keycap_badge,
+    modal_backdrop, recessed_well, style_embossed_surface,
+};
 
 /// Search input placeholder (set on the shell-owned input at construction).
 pub const PALETTE_PLACEHOLDER: &str = "Jump to anything\u{2026}";
@@ -258,7 +262,6 @@ pub fn render_palette_overlay(
     if !open {
         return None;
     }
-    let line = hairline(palette);
     let on_close_bg = callbacks.on_close.clone();
 
     let mut list = div()
@@ -270,7 +273,7 @@ pub fn render_palette_overlay(
         .py(px(GestuSpacing::SM))
         .flex()
         .flex_col()
-        .gap(px(2.0));
+        .gap(px(3.0));
     for (idx, entry) in entries.iter().enumerate() {
         list = list.child(palette_row(
             entry,
@@ -281,25 +284,19 @@ pub fn render_palette_overlay(
     }
 
     Some(
-        div()
+        modal_backdrop(palette)
             .id("palette-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(argb_alpha(0xFF00_0000, 0.68))
             .flex()
             .items_center()
             .justify_center()
             .p(px(24.0))
             .on_click(move |_, _, app| on_close_bg(app))
             .child(
-                div()
+                card_plate(palette)
                     .id("palette-card")
                     .w(px(560.0))
                     .max_h(px(480.0))
                     .rounded(px(GestuRadius::SHEET))
-                    .border_1()
-                    .border_color(line)
-                    .bg(argb_to_hsla(palette.surface_container))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -307,20 +304,31 @@ pub fn render_palette_overlay(
                     .child(
                         div()
                             .w_full()
-                            .px(px(GestuSpacing::XL))
-                            .pt(px(GestuSpacing::MD))
+                            .px(px(GestuSpacing::LG))
+                            .py(px(GestuSpacing::MD))
                             .child(
-                                div()
+                                recessed_well(palette)
                                     .w_full()
-                                    .rounded(px(GestuRadius::CONTROL))
-                                    .bg(argb_to_hsla(palette.surface_container_low))
-                                    .border_1()
-                                    .border_color(line)
                                     .px(px(10.0))
-                                    .py(px(6.0))
-                                    .child(Input::new(search).appearance(false).bordered(false)),
+                                    .py(px(4.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon(
+                                        IconName::Search,
+                                        px(14.0),
+                                        argb_to_hsla(palette.on_surface_variant),
+                                    ))
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(search).appearance(false).bordered(false),
+                                        ),
+                                    )
+                                    .child(keycap_badge("Esc", palette)),
                             ),
                     )
+                    .child(bar_hairline(palette))
                     .child(list),
             )
             .into_any_element(),
@@ -335,14 +343,23 @@ fn palette_row(
 ) -> AnyElement {
     let on_activate = on_activate.clone();
     let action = entry.action.clone();
+    let variant = if is_selected {
+        EmbossedVariant::Tonal
+    } else {
+        EmbossedVariant::Ghost
+    };
+    let label_color = if is_selected {
+        argb_to_hsla(palette.on_secondary_container)
+    } else {
+        argb_to_hsla(palette.on_background)
+    };
     let mut row = div()
         .id(SharedString::from(format!("palette-row-{}", entry.label)))
         .w_full()
         .min_w_0()
-        .cursor_pointer()
         .px(px(10.0))
         .py(px(7.0))
-        .rounded(px(GestuRadius::SMALL))
+        .rounded(px(GestuRadius::CONTROL))
         .flex()
         .flex_row()
         .items_center()
@@ -352,23 +369,49 @@ fn palette_row(
             div()
                 .flex_1()
                 .min_w_0()
+                .truncate()
                 .text_size(px(13.5))
-                .text_color(argb_to_hsla(palette.on_background))
+                .font_weight(if is_selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(label_color)
                 .child(entry.label.clone()),
         );
-    if is_selected {
-        row = row.bg(argb_to_hsla(palette.surface_container_high));
-    }
     if let Some(chip) = &entry.chip {
-        row = row.child(
+        let chip_el = if chip.contains('+') {
+            keycap_badge(chip.clone(), palette)
+        } else if chip == REVIEW_CHIP {
             div()
                 .flex_shrink_0()
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(GestuRadius::PILL))
+                .bg(argb_alpha(palette.primary, if palette.dark { 0.18 } else { 0.14 }))
+                .border_1()
+                .border_color(argb_alpha(palette.primary, 0.42))
                 .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(argb_to_hsla(palette.primary))
+                .child(chip.clone())
+        } else {
+            div()
+                .flex_shrink_0()
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(GestuRadius::SNUG))
+                .bg(argb_to_hsla(palette.surface_container_high))
+                .border_1()
+                .border_color(argb_alpha(palette.outline_variant, 0.70))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(argb_to_hsla(palette.on_surface_variant))
-                .child(chip.clone()),
-        );
+                .child(chip.clone())
+        };
+        row = row.child(chip_el);
     }
-    row.into_any_element()
+    style_embossed_surface(row, variant, palette, false).into_any_element()
 }
 
 /// Absolute path for a walked relative path (kept for the shell's

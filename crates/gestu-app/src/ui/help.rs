@@ -18,8 +18,12 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
-use crate::ui::tokens::{GestuRadius, GestuSpacing};
+use crate::icons::{IconName, icon};
+use crate::theme::{GestuPalette, argb_to_hsla};
+use crate::ui::tokens::{
+    EmbossedVariant, GestuRadius, GestuSpacing, bar_hairline, card_plate, embossed_button,
+    modal_backdrop, recessed_well, section_icon_tile,
+};
 
 /// Overlay title.
 pub const HELP_TITLE: &str = "Help";
@@ -188,7 +192,6 @@ pub fn render_help_overlay(
     if !open {
         return None;
     }
-    let line = hairline(palette);
     let on_close_bg = callbacks.on_close.clone();
     let on_close_btn = callbacks.on_close.clone();
 
@@ -213,26 +216,20 @@ pub fn render_help_overlay(
     }
 
     Some(
-        div()
+        modal_backdrop(palette)
             .id("help-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(argb_alpha(0xFF00_0000, 0.68))
             .flex()
             .items_center()
             .justify_center()
             .p(px(24.0))
             .on_click(move |_, _, app| on_close_bg(app))
             .child(
-                div()
+                card_plate(palette)
                     .id("help-card")
                     .w(px(600.0))
                     .h(px(560.0))
                     .max_h(px(560.0))
                     .rounded(px(GestuRadius::SHEET))
-                    .border_1()
-                    .border_color(line)
-                    .bg(argb_to_hsla(palette.surface_container))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -242,8 +239,6 @@ pub fn render_help_overlay(
                             .w_full()
                             .px(px(GestuSpacing::XL))
                             .py(px(GestuSpacing::MD))
-                            .border_b_1()
-                            .border_color(line)
                             .flex()
                             .flex_row()
                             .items_center()
@@ -251,41 +246,64 @@ pub fn render_help_overlay(
                             .gap(px(GestuSpacing::MD))
                             .child(
                                 div()
-                                    .text_size(px(15.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(argb_to_hsla(palette.on_background))
-                                    .child(HELP_TITLE),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(GestuSpacing::CONTROL))
+                                    .child(section_icon_tile(
+                                        IconName::CircleQuestionMark,
+                                        30.0,
+                                        15.0,
+                                        palette,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(argb_to_hsla(palette.on_background))
+                                            .child(HELP_TITLE),
+                                    ),
                             )
                             .child(
-                                div()
-                                    .id("help-close-btn")
-                                    .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(GestuRadius::SMALL))
-                                    .bg(argb_to_hsla(palette.surface_container_high))
-                                    .text_size(px(12.0))
-                                    .text_color(argb_to_hsla(palette.on_background))
-                                    .hover(|s| s.opacity(0.90))
-                                    .on_click(move |_, _, app| on_close_btn(app))
-                                    .child(CLOSE_LABEL),
+                                embossed_button(
+                                    "help-close-btn",
+                                    CLOSE_LABEL,
+                                    Some(IconName::X),
+                                    EmbossedVariant::Neutral,
+                                    palette,
+                                    false,
+                                )
+                                .h(px(30.0))
+                                .px(px(10.0))
+                                .text_size(px(12.0))
+                                .on_click(move |_, _, app| on_close_btn(app)),
                             ),
                     )
+                    .child(bar_hairline(palette))
                     .child(
                         div()
                             .w_full()
                             .px(px(GestuSpacing::XL))
                             .pt(px(GestuSpacing::MD))
                             .child(
-                                div()
+                                recessed_well(palette)
                                     .w_full()
-                                    .rounded(px(GestuRadius::CONTROL))
-                                    .bg(argb_to_hsla(palette.surface_container_low))
-                                    .border_1()
-                                    .border_color(line)
                                     .px(px(10.0))
-                                    .py(px(6.0))
-                                    .child(Input::new(search).appearance(false).bordered(false)),
+                                    .py(px(4.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon(
+                                        IconName::Search,
+                                        px(14.0),
+                                        argb_to_hsla(palette.on_surface_variant),
+                                    ))
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(search).appearance(false).bordered(false),
+                                        ),
+                                    ),
                             ),
                     )
                     .child(list),

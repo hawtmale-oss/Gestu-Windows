@@ -10,9 +10,9 @@ use std::sync::atomic::Ordering;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{
-    Anchor, AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, anchored, deferred, div, point,
-    prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, BoxShadow, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, anchored, deferred, div, linear_color_stop,
+    linear_gradient, point, prelude::FluentBuilder as _, px,
 };
 
 use crate::icons::icon;
@@ -20,9 +20,12 @@ use crate::model_picker::{
     LocalEngineBadge, ModelChoice, ModelChoiceKind, thinking_hint, thinking_label,
 };
 use crate::state::{AppController, AppRoute, SettingsSection, UiNotification};
-use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
+use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, darken_argb, hairline, lighten_argb};
 use crate::ui::harness::{HarnessSandboxMode, HarnessWorkspaceState};
-use crate::ui::tokens::{GestuRadius, GestuSemantics, GestuSpacing};
+use crate::ui::tokens::{
+    EmbossedVariant, GestuRadius, GestuSemantics, GestuSpacing, card_plate, embossed_foreground,
+    style_embossed_surface,
+};
 use gestu_llm::stream::ThinkingDepth;
 use gestu_storage::models::ThemeMode;
 
@@ -66,7 +69,7 @@ impl AppController {
     }
 }
 
-/// A round, borderless icon button for the composer toolbar.
+/// A round, tactile embossed icon key for the composer toolbar.
 pub fn icon_button(
     id: impl Into<SharedString>,
     name: IconName,
@@ -74,14 +77,14 @@ pub fn icon_button(
     active: bool,
     on_click: impl Fn(&mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let fg = if active {
-        argb_to_hsla(palette.on_secondary_container)
+    let variant = if active {
+        EmbossedVariant::Tonal
     } else {
-        argb_to_hsla(palette.on_surface_variant)
+        EmbossedVariant::Ghost
     };
-    div()
+    let fg = embossed_foreground(variant, palette, false);
+    let base = div()
         .id(id.into())
-        .cursor_pointer()
         .flex_shrink_0()
         .w(px(34.0))
         .h(px(34.0))
@@ -89,17 +92,12 @@ pub fn icon_button(
         .flex()
         .items_center()
         .justify_center()
-        .when(active, |el| {
-            el.bg(argb_to_hsla(palette.secondary_container))
-                .border_1()
-                .border_color(argb_alpha(palette.secondary, 0.45))
-        })
-        .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
         .on_click(move |_, window, cx| on_click(window, cx))
-        .child(icon(name, px(16.5), fg))
+        .child(icon(name, px(16.5), fg));
+    style_embossed_surface(base, variant, palette, false)
 }
 
-/// A quiet pill chip: leading icon, label, trailing chevron.
+/// An embossed hardware pill chip: leading icon, label, trailing chevron.
 fn chip(
     id: &'static str,
     lead: IconName,
@@ -108,28 +106,19 @@ fn chip(
     open: bool,
     max_label_w: f32,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let line = hairline(palette);
-    div()
+    let variant = if open {
+        EmbossedVariant::Tonal
+    } else {
+        EmbossedVariant::Neutral
+    };
+    let base = div()
         .id(id)
-        .cursor_pointer()
         .flex_shrink_1()
         .min_w_0()
         .h(px(32.0))
         .pl(px(10.0))
         .pr(px(8.0))
         .rounded(px(GestuRadius::PILL))
-        .border_1()
-        .border_color(if open {
-            argb_alpha(palette.secondary, 0.55)
-        } else {
-            line
-        })
-        .bg(if open {
-            argb_to_hsla(palette.secondary_container)
-        } else {
-            argb_to_hsla(palette.surface_container)
-        })
-        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_highest)))
         .flex()
         .flex_row()
         .items_center()
@@ -171,19 +160,15 @@ fn chip(
             } else {
                 palette.on_surface_variant
             }),
-        ))
+        ));
+    style_embossed_surface(base, variant, palette, false)
 }
 
-/// The floating panel a picker draws into.
+/// The floating elevated panel a picker draws into (specular card plate; outer anchor adds `shadow_lg`).
 fn popover_panel(palette: &GestuPalette, width: f32) -> gpui_kit::Div {
-    div()
+    card_plate(palette)
         .w(px(width))
         .p(px(GestuSpacing::COMPACT))
-        .rounded(px(GestuRadius::CARD))
-        .border_1()
-        .border_color(argb_to_hsla(palette.outline_variant))
-        .bg(argb_to_hsla(palette.surface_container))
-        .shadow_lg()
         .flex()
         .flex_col()
         .gap(px(2.0))
@@ -230,20 +215,18 @@ fn menu_row(
     } else {
         argb_to_hsla(palette.on_surface_variant)
     };
-    div()
+    let variant = if selected {
+        EmbossedVariant::Tonal
+    } else {
+        EmbossedVariant::Ghost
+    };
+    let base = div()
         .id(id)
-        .cursor_pointer()
         .flex_shrink_0()
         .w_full()
         .px(px(10.0))
         .py(px(7.0))
         .rounded(px(GestuRadius::CONTROL))
-        .when(selected, |el| {
-            el.bg(argb_to_hsla(palette.secondary_container))
-                .border_1()
-                .border_color(argb_alpha(palette.secondary, 0.42))
-        })
-        .hover(|s| s.bg(argb_alpha(palette.on_background, 0.07)))
         .flex()
         .flex_row()
         .items_center()
@@ -297,7 +280,8 @@ fn menu_row(
                 px(15.0),
                 argb_to_hsla(palette.secondary),
             ))
-        })
+        });
+    style_embossed_surface(base, variant, palette, false)
 }
 
 fn open_settings_section(ctrl: &Arc<AppController>, section: SettingsSection) {
@@ -565,7 +549,7 @@ fn float_from_chip_aligned(
         .into_any_element()
 }
 
-/// Compact `⋯` dot-menu trigger pill with optional active-status indicator dot.
+/// Compact `⋯` embossed dot-menu trigger pill with optional glowing status LED dot.
 fn dot_menu_trigger(
     id: impl Into<SharedString>,
     open: bool,
@@ -573,51 +557,44 @@ fn dot_menu_trigger(
     palette: &GestuPalette,
     on_click: impl Fn(&mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let line = hairline(palette);
-    div()
+    let variant = if open {
+        EmbossedVariant::Tonal
+    } else {
+        EmbossedVariant::Neutral
+    };
+    let icon_fg = argb_to_hsla(if open {
+        palette.on_secondary_container
+    } else {
+        palette.on_surface_variant
+    });
+    let base = div()
         .id(id.into())
-        .cursor_pointer()
         .flex_shrink_0()
         .h(px(30.0))
         .min_w(px(30.0))
         .px(px(8.0))
         .rounded(px(GestuRadius::PILL))
-        .border_1()
-        .border_color(if open {
-            argb_alpha(palette.secondary, 0.55)
-        } else {
-            line
-        })
-        .bg(if open {
-            argb_to_hsla(palette.secondary_container)
-        } else {
-            argb_to_hsla(palette.surface_container)
-        })
-        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
         .flex()
         .flex_row()
         .items_center()
         .justify_center()
         .gap(px(4.0))
         .on_click(move |_, window, cx| on_click(window, cx))
-        .child(icon(
-            IconName::Ellipsis,
-            px(15.0),
-            argb_to_hsla(if open {
-                palette.on_secondary_container
-            } else {
-                palette.on_surface_variant
-            }),
-        ))
+        .child(icon(IconName::Ellipsis, px(15.0), icon_fg))
         .when_some(alert_color, |el, col| {
             el.child(
                 div()
-                    .w(px(6.0))
-                    .h(px(6.0))
+                    .w(px(6.5))
+                    .h(px(6.5))
                     .rounded(px(GestuRadius::PILL))
-                    .bg(argb_to_hsla(col)),
+                    .bg(argb_to_hsla(col))
+                    .shadow(vec![
+                        BoxShadow::new(px(0.0), px(0.0), argb_alpha(col, 0.72))
+                            .blur_radius(px(5.0)),
+                    ]),
             )
-        })
+        });
+    style_embossed_surface(base, variant, palette, false)
 }
 
 /// The composer's model chip sized for the active content width.
@@ -735,8 +712,8 @@ pub fn thinking_chip(ctrl: &Arc<AppController>, palette: &GestuPalette) -> Optio
 
 /// Turbo (Full Access) toggle beside the tok/s readout: one click flips the same
 /// bool + safety preset pair the phone PM toggle drives (`set_pm_turbo`), so the
-/// compose bar, Settings switch, and phone always agree. On-state reads as a
-/// caution (error container), matching the Full Access warning card.
+/// compose bar, Settings switch, and phone always agree. On-state uses forged Danger
+/// embossed metal matching the Full Access warning chrome.
 pub fn turbo_chip_sized(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
@@ -744,16 +721,15 @@ pub fn turbo_chip_sized(
 ) -> AnyElement {
     let on = ctrl.is_full_access_effective();
     let c = ctrl.clone();
-    let (bg, fg) = if on {
-        (
-            argb_to_hsla(palette.error_container),
-            argb_to_hsla(palette.error),
-        )
+    let variant = if on {
+        EmbossedVariant::Danger
     } else {
-        (
-            argb_to_hsla(palette.surface_container),
-            argb_to_hsla(palette.on_surface_variant),
-        )
+        EmbossedVariant::Neutral
+    };
+    let fg = if on {
+        embossed_foreground(EmbossedVariant::Danger, palette, false)
+    } else {
+        argb_to_hsla(palette.on_surface_variant)
     };
     let label = if compact {
         if on { "Turbo" } else { "Safe" }
@@ -762,19 +738,16 @@ pub fn turbo_chip_sized(
     } else {
         "Turbo · Off"
     };
-    div()
+    let base = div()
         .id("composer-turbo-chip")
-        .cursor_pointer()
         .flex_shrink_0()
         .h(px(28.0))
-        .px(px(9.0))
+        .px(px(10.0))
         .rounded(px(GestuRadius::PILL))
-        .bg(bg)
         .flex()
         .flex_row()
         .items_center()
         .gap(px(5.0))
-        .hover(|s| s.opacity(0.90))
         .on_click(move |_, _, cx| {
             crate::state::set_pm_turbo(&c, !on);
             cx.refresh_windows();
@@ -787,8 +760,8 @@ pub fn turbo_chip_sized(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(fg)
                 .child(label),
-        )
-        .into_any_element()
+        );
+    style_embossed_surface(base, variant, palette, false).into_any_element()
 }
 
 /// Quick toggle beside Turbo that turns off creating/mutating new memories while keeping existing
@@ -802,52 +775,132 @@ pub fn memory_writes_chip(
     let master = ctrl.settings.is_memory_enabled();
     let writes_on = ctrl.settings.is_memory_writes_enabled();
     let c = ctrl.clone();
-    let (bg, fg, lead, label) = if writes_on {
-        (
-            argb_to_hsla(palette.surface_container),
-            argb_to_hsla(palette.on_surface_variant),
-            IconName::Bookmark,
-            if compact {
-                "Mem · On"
-            } else {
-                "Memories · On"
-            },
-        )
+    let label = if writes_on {
+        if compact {
+            "Mem · On"
+        } else {
+            "Memories · On"
+        }
+    } else if compact {
+        "Mem · Off"
     } else {
-        (
-            argb_to_hsla(sem.status_warn_container),
-            argb_to_hsla(sem.on_status_warn_container),
-            IconName::Pause,
-            if compact {
-                "Mem · Off"
-            } else {
-                "Memories · Off"
-            },
-        )
+        "Memories · Off"
     };
+
+    if writes_on {
+        let fg = argb_to_hsla(palette.on_surface_variant);
+        let base = div()
+            .id("composer-memory-writes-chip")
+            .flex_shrink_0()
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(GestuRadius::PILL))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .on_click(move |_, _, cx| {
+                if !master {
+                    c.settings.set_memory_enabled(true);
+                    c.settings.set_memory_writes_enabled(true);
+                } else {
+                    c.settings.set_memory_writes_enabled(false);
+                }
+                cx.refresh_windows();
+            })
+            .child(icon(IconName::Bookmark, px(13.0), fg))
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg)
+                    .child(label),
+            );
+        return style_embossed_surface(base, EmbossedVariant::Neutral, palette, false)
+            .into_any_element();
+    }
+
+    // Paused warning state: embossed warning-tinted hardware pill with hover lift + active recess.
+    let dark = palette.dark;
+    let rest_top = lighten_argb(sem.status_warn_container, if dark { 0.12 } else { 0.16 });
+    let rest_bot = darken_argb(sem.status_warn_container, if dark { 0.16 } else { 0.08 });
+    let hover_top = lighten_argb(sem.status_warn_container, if dark { 0.18 } else { 0.24 });
+    let hover_bot = darken_argb(sem.status_warn_container, if dark { 0.10 } else { 0.04 });
+    let active_top = darken_argb(sem.status_warn_container, 0.14);
+    let active_bot = darken_argb(sem.status_warn_container, 0.22);
+    let spec_tint = lighten_argb(sem.status_warn, 0.72);
+    let fg = argb_to_hsla(sem.on_status_warn_container);
+    let rest_border = argb_alpha(sem.status_warn, 0.56);
+    let hover_border = argb_alpha(sem.status_warn, 0.80);
+    let focus_border = argb_to_hsla(palette.primary);
+
     div()
         .id("composer-memory-writes-chip")
         .cursor_pointer()
         .flex_shrink_0()
         .h(px(28.0))
-        .px(px(9.0))
+        .px(px(10.0))
         .rounded(px(GestuRadius::PILL))
-        .bg(bg)
+        .border_1()
+        .border_color(rest_border)
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(argb_to_hsla(rest_top), 0.0),
+            linear_color_stop(argb_to_hsla(rest_bot), 1.0),
+        ))
+        .shadow(vec![
+            BoxShadow::new(px(0.0), px(1.5), argb_alpha(0xFF00_0000, if dark { 0.30 } else { 0.12 }))
+                .blur_radius(px(4.5)),
+            BoxShadow::new(px(0.0), px(2.0), argb_alpha(spec_tint, if dark { 0.28 } else { 0.65 }))
+                .blur_radius(px(0.75))
+                .inset(),
+            BoxShadow::new(px(0.0), px(-2.25), argb_alpha(0xFF00_0000, if dark { 0.28 } else { 0.10 }))
+                .blur_radius(px(1.0))
+                .inset(),
+        ])
+        .hover(move |s| {
+            s.bg(linear_gradient(
+                180.0,
+                linear_color_stop(argb_to_hsla(hover_top), 0.0),
+                linear_color_stop(argb_to_hsla(hover_bot), 1.0),
+            ))
+            .border_color(hover_border)
+            .shadow(vec![
+                BoxShadow::new(px(0.0), px(2.5), argb_alpha(0xFF00_0000, if dark { 0.36 } else { 0.16 }))
+                    .blur_radius(px(6.5)),
+                BoxShadow::new(px(0.0), px(2.0), argb_alpha(spec_tint, if dark { 0.36 } else { 0.78 }))
+                    .blur_radius(px(0.75))
+                    .inset(),
+            ])
+        })
+        .active(move |s| {
+            s.bg(linear_gradient(
+                180.0,
+                linear_color_stop(argb_to_hsla(active_top), 0.0),
+                linear_color_stop(argb_to_hsla(active_bot), 1.0),
+            ))
+            .shadow(vec![
+                BoxShadow::new(px(0.0), px(2.5), argb_alpha(0xFF00_0000, if dark { 0.42 } else { 0.22 }))
+                    .blur_radius(px(2.5))
+                    .inset(),
+            ])
+        })
+        .focus_visible(move |s| s.border_color(focus_border))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(5.0))
-        .hover(|s| s.opacity(0.90))
         .on_click(move |_, _, cx| {
             if !master {
                 c.settings.set_memory_enabled(true);
                 c.settings.set_memory_writes_enabled(true);
             } else {
-                c.settings.set_memory_writes_enabled(!writes_on);
+                c.settings.set_memory_writes_enabled(true);
             }
             cx.refresh_windows();
         })
-        .child(icon(lead, px(13.0), fg))
+        .child(icon(IconName::Pause, px(13.0), fg))
         .child(
             div()
                 .whitespace_nowrap()
@@ -1489,36 +1542,36 @@ pub fn local_engine_pill(ctrl: &Arc<AppController>, palette: &GestuPalette) -> O
         ),
     };
     let c = ctrl.clone();
-    Some(
-        div()
-            .id("local-engine-pill")
-            .flex_shrink_1()
-            .min_w_0()
-            .h(px(28.0))
-            .px(px(9.0))
-            .rounded(px(GestuRadius::PILL))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(5.0))
-            .when(retry, |el| {
-                el.cursor_pointer()
-                    .hover(|s| s.bg(argb_alpha(palette.on_background, 0.06)))
-                    .on_click(move |_, _, cx| {
-                        c.warm_up_local_model();
-                        cx.refresh_windows();
-                    })
-            })
-            .child(icon(lead, px(13.0), argb_to_hsla(color)))
-            .child(
-                div()
-                    .truncate()
-                    .text_size(px(11.5))
-                    .text_color(argb_to_hsla(color))
-                    .child(text),
-            )
-            .into_any_element(),
-    )
+    let base = div()
+        .id("local-engine-pill")
+        .flex_shrink_1()
+        .min_w_0()
+        .h(px(28.0))
+        .px(px(9.0))
+        .rounded(px(GestuRadius::PILL))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .child(icon(lead, px(13.0), argb_to_hsla(color)))
+        .child(
+            div()
+                .truncate()
+                .text_size(px(11.5))
+                .text_color(argb_to_hsla(color))
+                .child(text),
+        );
+    let pill = if retry {
+        style_embossed_surface(base, EmbossedVariant::Ghost, palette, false).on_click(
+            move |_, _, cx| {
+                c.warm_up_local_model();
+                cx.refresh_windows();
+            },
+        )
+    } else {
+        base
+    };
+    Some(pill.into_any_element())
 }
 
 pub fn reply_actions(

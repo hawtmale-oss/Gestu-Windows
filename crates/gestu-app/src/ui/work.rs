@@ -4,6 +4,11 @@ use crate::icons::{IconName, icon};
 use crate::state::{AppController, UiNotification, extract_created_file_from_tool_output};
 use crate::theme::{GestuPalette, argb_to_hsla, hairline};
 use crate::turn_runtime::read_recover;
+use crate::ui::tokens::{
+    CalloutTone, EmbossedVariant, GestuRadius, bar_hairline, callout_box, card_plate,
+    embossed_button, embossed_chip, hero_card_plate, recessed_well, section_icon_tile,
+    style_embossed_surface,
+};
 use gestu_storage::models::{ChatMessage, ChatRole, CreatedFile, MessagePart};
 use gestu_tools::harness::{HarnessGoalState, TodoStatus};
 use gpui_kit::{
@@ -37,29 +42,37 @@ pub fn show(ctrl: &AppController, open: bool) {
 pub fn toggle(ctrl: &Arc<AppController>, p: &GestuPalette, label: bool) -> AnyElement {
     let open = enabled(ctrl);
     let c = ctrl.clone();
-    div()
+    let variant = if open {
+        EmbossedVariant::Tonal
+    } else {
+        EmbossedVariant::Neutral
+    };
+    let base = div()
         .id("toggle-work")
         .flex()
         .items_center()
         .flex_shrink_0()
-        .gap(px(5.))
+        .gap(px(6.))
         .h(px(32.))
-        .px(px(9.))
-        .rounded(px(16.))
-        .border_1()
-        .border_color(hairline(p))
+        .px(px(10.))
+        .rounded(px(GestuRadius::PILL))
         .text_size(px(12.))
-        .text_color(argb_to_hsla(p.on_background))
-        .cursor_pointer()
-        .when(open, |b| b.bg(argb_to_hsla(p.secondary_container)))
-        .hover(|b| b.bg(argb_to_hsla(p.surface_container_high)))
+        .font_weight(FontWeight::MEDIUM)
         .on_click(move |_, _, cx| {
             show(&c, !open);
             cx.refresh_windows()
         })
-        .child(icon(IconName::ListChecks, px(16.), argb_to_hsla(p.primary)))
-        .when(label, |b| b.child("Work"))
-        .into_any_element()
+        .child(icon(
+            IconName::ListChecks,
+            px(15.),
+            argb_to_hsla(if open {
+                p.on_secondary_container
+            } else {
+                p.primary
+            }),
+        ))
+        .when(label, |b| b.child("Work"));
+    style_embossed_surface(base, variant, p, false).into_any_element()
 }
 
 #[derive(Default)]
@@ -211,18 +224,14 @@ fn artifact(path: &str) -> bool {
 }
 
 fn card(p: &GestuPalette) -> gpui_kit::Div {
-    div()
+    card_plate(p)
         .flex()
         .flex_col()
         .flex_shrink_0()
         .min_w_0()
         .w_full()
         .gap(px(6.))
-        .p(px(11.))
-        .border_1()
-        .border_color(hairline(p))
-        .rounded(px(12.))
-        .bg(argb_to_hsla(p.surface_container))
+        .p(px(12.))
 }
 
 pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElement {
@@ -233,9 +242,10 @@ pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElem
     let mut tabs = div()
         .flex()
         .items_center()
-        .gap(px(3.))
+        .gap(px(5.))
         .px(px(10.))
-        .pb(px(8.))
+        .pt(px(8.))
+        .pb(px(6.))
         .flex_shrink_0();
     let active = match tab.as_str() {
         "Artifacts" => "Artifacts",
@@ -245,24 +255,22 @@ pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElem
     for label in ["Tasks", "Artifacts", "Files created"] {
         let c = ctrl.clone();
         tabs = tabs.child(
-            div()
-                .id(format!("work-{label}"))
-                .cursor_pointer()
-                .rounded(px(14.))
-                .text_size(px(12.))
-                .px(px(9.))
-                .py(px(6.))
-                .whitespace_nowrap()
-                .when(label == active, |b| {
-                    b.bg(argb_to_hsla(p.secondary_container))
-                        .text_color(argb_to_hsla(p.on_secondary_container))
-                })
-                .hover(|b| b.bg(argb_to_hsla(p.surface_container_high)))
-                .on_click(move |_, _, cx| {
-                    c.settings.put_string(TAB, label);
-                    cx.refresh_windows()
-                })
-                .child(label),
+            embossed_chip(
+                format!("work-{label}"),
+                label,
+                None,
+                label == active,
+                false,
+                p,
+            )
+            .h(px(28.))
+            .px(px(10.))
+            .rounded(px(GestuRadius::PILL))
+            .whitespace_nowrap()
+            .on_click(move |_, _, cx| {
+                c.settings.put_string(TAB, label);
+                cx.refresh_windows()
+            }),
         );
     }
     let muted = argb_to_hsla(p.on_surface_variant);
@@ -287,8 +295,20 @@ pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElem
                 .map(|m| m.text())
                 .unwrap_or_default();
             body = body.child(
-                card(p)
-                    .child(div().text_color(accent).child("In progress"))
+                hero_card_plate(p)
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .w_full()
+                    .gap(px(6.))
+                    .p(px(12.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(accent)
+                            .child("In progress"),
+                    )
                     .child(div().truncate().child(title))
                     .when(live.is_empty(), |b| {
                         b.child(
@@ -302,11 +322,16 @@ pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElem
         for tool in live {
             body = body.child(
                 card(p)
-                    .child(div().text_color(accent).child(format!(
-                        "{} · {}s",
-                        crate::voice::humanize_tool_name(&tool.name),
-                        tool.started_at.elapsed().as_secs()
-                    )))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(accent)
+                            .child(format!(
+                                "{} · {}s",
+                                crate::voice::humanize_tool_name(&tool.name),
+                                tool.started_at.elapsed().as_secs()
+                            )),
+                    )
                     .child(div().truncate().child(tool.detail)),
             );
         }
@@ -337,11 +362,13 @@ pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElem
                 );
             }
         } else if !rt.is_active() {
-            body = body.child(
-                div()
-                    .text_color(muted)
-                    .child("Live work and task checklists for this chat will appear here."),
-            );
+            body = body.child(callout_box(
+                CalloutTone::Info,
+                Some(IconName::ListChecks),
+                Some("No active tasks"),
+                "Live work and task checklists for this chat will appear here.",
+                p,
+            ));
         }
     } else {
         let artifacts = active == "Artifacts";
@@ -381,52 +408,76 @@ pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElem
                     )
                     .child(
                         div()
+                            .pt(px(2.))
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .text_size(px(12.))
-                            .gap(px(10.))
-                            .text_color(accent)
+                            .gap(px(6.))
                             .when(open, |b| {
                                 b.child(
-                                    div()
-                                        .id(format!("work-open-{i}"))
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, _| {
-                                            if let Err(e) =
-                                                file_paths::open_path_default(Path::new(&path))
-                                            {
-                                                let _ = notify.send(UiNotification::StatusMessage(
-                                                    e.to_string(),
-                                                ));
-                                            }
-                                        })
-                                        .child("Open"),
+                                    embossed_button(
+                                        format!("work-open-{i}"),
+                                        "Open",
+                                        Some(IconName::ExternalLink),
+                                        EmbossedVariant::Tonal,
+                                        p,
+                                        false,
+                                    )
+                                    .h(px(26.))
+                                    .px(px(9.))
+                                    .gap(px(5.))
+                                    .rounded(px(GestuRadius::SMALL))
+                                    .text_size(px(11.5))
+                                    .on_click(move |_, _, _| {
+                                        if let Err(e) =
+                                            file_paths::open_path_default(Path::new(&path))
+                                        {
+                                            let _ = notify
+                                                .send(UiNotification::StatusMessage(e.to_string()));
+                                        }
+                                    }),
                                 )
                             })
                             .child(
-                                div()
-                                    .id(format!("work-show-{i}"))
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, _| {
-                                        if let Err(e) =
-                                            file_paths::reveal_in_explorer(Path::new(&reveal))
-                                        {
-                                            let _ = tx
-                                                .send(UiNotification::StatusMessage(e.to_string()));
-                                        }
-                                    })
-                                    .child("Show in folder"),
+                                embossed_button(
+                                    format!("work-show-{i}"),
+                                    "Show in folder",
+                                    Some(IconName::Folder),
+                                    EmbossedVariant::Neutral,
+                                    p,
+                                    false,
+                                )
+                                .h(px(26.))
+                                .px(px(9.))
+                                .gap(px(5.))
+                                .rounded(px(GestuRadius::SMALL))
+                                .text_size(px(11.5))
+                                .on_click(move |_, _, _| {
+                                    if let Err(e) =
+                                        file_paths::reveal_in_explorer(Path::new(&reveal))
+                                    {
+                                        let _ = tx
+                                            .send(UiNotification::StatusMessage(e.to_string()));
+                                    }
+                                }),
                             )
                             .child(
-                                div()
-                                    .id(format!("work-copy-{i}"))
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy.clone(),
-                                        ))
-                                    })
-                                    .child("Copy path"),
+                                embossed_button(
+                                    format!("work-copy-{i}"),
+                                    "Copy path",
+                                    Some(IconName::Copy),
+                                    EmbossedVariant::Neutral,
+                                    p,
+                                    false,
+                                )
+                                .h(px(26.))
+                                .px(px(9.))
+                                .gap(px(5.))
+                                .rounded(px(GestuRadius::SMALL))
+                                .text_size(px(11.5))
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                                }),
                             ),
                     ),
             );
@@ -451,28 +502,61 @@ pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElem
                                 .truncate()
                                 .child(lang.clone()),
                         )
-                        .child(div().text_size(px(12.)).text_color(muted).child(preview))
                         .child(
-                            div()
-                                .id(format!("work-snippet-{i}"))
-                                .cursor_pointer()
-                                .text_color(accent)
+                            recessed_well(p)
+                                .w_full()
+                                .p(px(8.))
+                                .font_family("JetBrains Mono")
+                                .text_size(px(11.5))
+                                .line_height(px(16.5))
+                                .text_color(muted)
+                                .child(preview),
+                        )
+                        .child(
+                            div().flex().child(
+                                embossed_button(
+                                    format!("work-snippet-{i}"),
+                                    "Copy block",
+                                    Some(IconName::Copy),
+                                    EmbossedVariant::Neutral,
+                                    p,
+                                    false,
+                                )
+                                .h(px(26.))
+                                .px(px(9.))
+                                .gap(px(5.))
+                                .rounded(px(GestuRadius::SMALL))
+                                .text_size(px(11.5))
                                 .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         source.snippets[i].1.clone(),
                                     ))
-                                })
-                                .child("Copy block"),
+                                }),
+                            ),
                         ),
                 );
             }
         }
         if count == 0 {
-            body = body.child(div().text_color(muted).child(if artifacts {
-                "Documents, media and code blocks from this chat will appear here."
-            } else {
-                "No files reported by the file or document tools in this chat yet."
-            }));
+            body = body.child(callout_box(
+                CalloutTone::Info,
+                Some(if artifacts {
+                    IconName::FileText
+                } else {
+                    IconName::Folder
+                }),
+                Some(if artifacts {
+                    "No artifacts yet"
+                } else {
+                    "No files created yet"
+                }),
+                if artifacts {
+                    "Documents, media and code blocks from this chat will appear here."
+                } else {
+                    "No files reported by the file or document tools in this chat yet."
+                },
+                p,
+            ));
         }
     }
     let c = ctrl.clone();
@@ -495,28 +579,35 @@ pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElem
         .child(
             div()
                 .flex()
-                .items_center()
+                .flex_col()
                 .flex_shrink_0()
-                .h(px(50.))
-                .px(px(12.))
-                .gap(px(8.))
-                .child(icon(IconName::ListChecks, px(17.), accent))
                 .child(
                     div()
-                        .flex_1()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Work"),
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .h(px(50.))
+                        .px(px(12.))
+                        .gap(px(8.))
+                        .child(section_icon_tile(IconName::ListChecks, 28.0, 15.0, p))
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Work"),
+                        )
+                        .child(icon_button(
+                            "close-work",
+                            IconName::X,
+                            p,
+                            false,
+                            move |_, cx| {
+                                show(&c, false);
+                                cx.refresh_windows();
+                            },
+                        )),
                 )
-                .child(icon_button(
-                    "close-work",
-                    IconName::X,
-                    p,
-                    false,
-                    move |_, cx| {
-                        show(&c, false);
-                        cx.refresh_windows();
-                    },
-                )),
+                .child(bar_hairline(p)),
         )
         .child(tabs)
         .child(body)

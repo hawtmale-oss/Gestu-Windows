@@ -12,14 +12,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use gestu_tools::gates::{
-    ConsentGates, MemoryConsentOutcome, PendingQueueEntry, PlanApprovalDecision,
-    PlanApprovalRequest,
+    ConsentGates, DestructiveActionType, MemoryConsentOutcome, PendingQueueEntry,
+    PlanApprovalDecision, PlanApprovalRequest,
 };
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, BoxShadow, Div, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px,
 };
 
 use crate::icons::{IconName, icon};
@@ -27,7 +27,10 @@ use crate::state::AppController;
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla};
 use crate::turn_runtime::{read_recover, write_recover};
 use crate::ui::settings::themed_textarea_box;
-use crate::ui::tokens::GestuRadius;
+use crate::ui::tokens::{
+    CalloutTone, EmbossedVariant, GestuRadius, GestuSemantics, GestuSpacing, approval_card_shell,
+    embossed_button, recessed_well, section_icon_tile,
+};
 
 /// Max characters kept from a one-line summary before truncation ("…").
 pub const SUMMARY_MAX_CHARS: usize = 120;
@@ -232,6 +235,140 @@ pub fn clean_edited_steps(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Semantic tone for an approval card:
+/// - `Error` for destructive actions (delete / wipe), `root`, and `ShellCommand`.
+/// - `Warning` for elevated/sensitive actions or destructive memory removal (`is_forget`).
+/// - `Accent` for plans, standard memory saves, and persona updates.
+pub fn approval_tone(
+    kind: &str,
+    action_type: Option<DestructiveActionType>,
+    is_forget: bool,
+) -> CalloutTone {
+    match kind {
+        "root" => CalloutTone::Error,
+        "action" => match action_type {
+            Some(
+                DestructiveActionType::HostFileDelete
+                | DestructiveActionType::EmailDelete
+                | DestructiveActionType::ShellCommand,
+            ) => CalloutTone::Error,
+            Some(DestructiveActionType::Other) => CalloutTone::Accent,
+            Some(_) => CalloutTone::Warning,
+            None => CalloutTone::Warning,
+        },
+        "memory" if is_forget => CalloutTone::Warning,
+        _ => CalloutTone::Accent,
+    }
+}
+
+/// Short effect-pill badge text matching Android's `PlanEffectPill` grammar.
+pub fn approval_effect_label(
+    kind: &str,
+    action_type: Option<DestructiveActionType>,
+    is_forget: bool,
+    step_count: usize,
+) -> String {
+    match kind {
+        "root" => "Elevated".to_string(),
+        "action" => match action_type {
+            Some(DestructiveActionType::HostFileDelete) => "Deletes files".to_string(),
+            Some(DestructiveActionType::HostFileWrite) => "Writes files".to_string(),
+            Some(DestructiveActionType::ShellCommand) => "Runs command".to_string(),
+            Some(DestructiveActionType::DesktopControl) => "Desktop control".to_string(),
+            Some(DestructiveActionType::McpWrite) => "External write".to_string(),
+            Some(DestructiveActionType::EmailSend) => "Sends email".to_string(),
+            Some(DestructiveActionType::EmailDelete) => "Deletes email".to_string(),
+            Some(DestructiveActionType::EmailOrganize) => "Organizes email".to_string(),
+            Some(DestructiveActionType::PersonalDataChange) => "Personal data".to_string(),
+            Some(DestructiveActionType::CommitmentChange) => "Commitment".to_string(),
+            Some(DestructiveActionType::TaskCancel) => "Cancels task".to_string(),
+            Some(DestructiveActionType::FileCopy) => "Copies files".to_string(),
+            Some(DestructiveActionType::DeviceToggle) => "Device state".to_string(),
+            _ => "Action".to_string(),
+        },
+        "memory" => {
+            if is_forget {
+                "Removes memory".to_string()
+            } else {
+                "Saves memory".to_string()
+            }
+        }
+        "plan" => {
+            if step_count == 0 {
+                "Execution plan".to_string()
+            } else if step_count == 1 {
+                "1 step".to_string()
+            } else {
+                format!("{step_count} steps")
+            }
+        }
+        "soul" => "Persona update".to_string(),
+        _ => "Permission".to_string(),
+    }
+}
+
+fn tone_accent_argb(tone: CalloutTone, palette: &GestuPalette) -> u32 {
+    let sem = GestuSemantics::for_palette(palette);
+    match tone {
+        CalloutTone::Error => palette.error,
+        CalloutTone::Warning => sem.status_warn,
+        CalloutTone::Info => sem.status_info,
+        CalloutTone::Success => sem.status_ok,
+        CalloutTone::Accent => palette.primary,
+    }
+}
+
+fn approval_icon_tile(icon_name: IconName, tone: CalloutTone, palette: &GestuPalette) -> Div {
+    if tone == CalloutTone::Accent {
+        return section_icon_tile(icon_name, 30.0, 15.0, palette);
+    }
+    let dark = palette.dark;
+    let oled = palette.is_oled();
+    let accent = tone_accent_argb(tone, palette);
+    div()
+        .w(px(30.0))
+        .h(px(30.0))
+        .flex_shrink_0()
+        .rounded(px(9.0))
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(argb_alpha(accent, if oled { 0.24 } else { 0.18 }), 0.0),
+            linear_color_stop(argb_alpha(accent, if oled { 0.10 } else { 0.08 }), 1.0),
+        ))
+        .border_1()
+        .border_color(argb_alpha(accent, if oled { 0.44 } else { 0.34 }))
+        .shadow(vec![
+            BoxShadow::new(
+                px(0.0),
+                px(2.0),
+                argb_alpha(0xFFFF_FFFF, if dark { 0.14 } else { 0.55 }),
+            )
+            .blur_radius(px(0.75))
+            .inset(),
+        ])
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon(icon_name, px(15.0), argb_to_hsla(accent)))
+}
+
+fn effect_pill(label: String, tone: CalloutTone, palette: &GestuPalette) -> Div {
+    let accent = tone_accent_argb(tone, palette);
+    let oled = palette.is_oled();
+    div()
+        .flex_shrink_0()
+        .px(px(8.0))
+        .py(px(2.5))
+        .rounded(px(GestuRadius::PILL))
+        .bg(argb_alpha(accent, if palette.dark { 0.16 } else { 0.12 }))
+        .border_1()
+        .border_color(argb_alpha(accent, if oled { 0.52 } else { 0.38 }))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(argb_to_hsla(accent))
+        .child(label)
+}
+
 /// Render the plan editor fields (title + steps + Approve plan / Cancel)
 /// for one pending plan request. Shared by Approve Center and Chat banner.
 pub fn render_plan_edit_fields(
@@ -258,52 +395,48 @@ pub fn render_plan_edit_fields(
         .child(themed_textarea_box(palette, Textarea::new(&editor.steps)))
         .child(
             div()
+                .pt(px(2.0))
                 .flex()
                 .flex_row()
+                .flex_wrap()
+                .items_center()
                 .gap(px(8.0))
                 .child(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-approve-edited")))
-                        .cursor_pointer()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(GestuRadius::SMALL))
-                        .bg(argb_to_hsla(palette.primary))
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_primary))
-                        .on_click(move |_, _, app| {
-                            let steps =
-                                clean_edited_steps(&steps_ent.read(app).value().to_string());
-                            if steps.is_empty() {
-                                return;
-                            }
-                            let mut title = title_ent.read(app).value().trim().to_string();
-                            if title.is_empty() {
-                                title = req_title_fallback.clone();
-                            }
-                            if gates.plan.resolve_edited(req_id, title, steps) {
-                                *write_recover(&editor_allow.editing) = None;
-                            }
-                            app.refresh_windows();
-                        })
-                        .child("Approve plan"),
+                    embossed_button(
+                        SharedString::from(format!("{id_prefix}-approve-edited")),
+                        "Approve plan",
+                        Some(IconName::Check),
+                        EmbossedVariant::Primary,
+                        palette,
+                        false,
+                    )
+                    .on_click(move |_, _, app| {
+                        let steps = clean_edited_steps(&steps_ent.read(app).value().to_string());
+                        if steps.is_empty() {
+                            return;
+                        }
+                        let mut title = title_ent.read(app).value().trim().to_string();
+                        if title.is_empty() {
+                            title = req_title_fallback.clone();
+                        }
+                        if gates.plan.resolve_edited(req_id, title, steps) {
+                            *write_recover(&editor_allow.editing) = None;
+                        }
+                        app.refresh_windows();
+                    }),
                 )
                 .child(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-cancel-edit")))
-                        .cursor_pointer()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(GestuRadius::SMALL))
-                        .bg(argb_to_hsla(palette.surface_container_high))
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(argb_to_hsla(palette.on_background))
-                        .on_click(move |_, _, app| {
-                            editor_cancel.cancel(app);
-                        })
-                        .child("Cancel"),
+                    embossed_button(
+                        SharedString::from(format!("{id_prefix}-cancel-edit")),
+                        "Cancel",
+                        Some(IconName::X),
+                        EmbossedVariant::Neutral,
+                        palette,
+                        false,
+                    )
+                    .on_click(move |_, _, app| {
+                        editor_cancel.cancel(app);
+                    }),
                 ),
         )
         .into_any_element()
@@ -324,22 +457,40 @@ pub fn render_plan_edit_card(
         .px(px(24.0))
         .pt(px(12.0))
         .child(
-            div()
+            approval_card_shell(CalloutTone::Accent, palette)
                 .w_full()
-                .p(px(14.0))
-                .rounded(px(GestuRadius::CARD))
-                .border_1()
-                .border_color(argb_alpha(palette.primary, 0.45))
-                .bg(argb_to_hsla(palette.primary_container))
+                .p(px(16.0))
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(12.0))
                 .child(
                     div()
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_primary_container))
-                        .child(format!("Approve plan: {}", req.title)),
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(section_icon_tile(IconName::ListChecks, 30.0, 15.0, palette))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(argb_to_hsla(palette.on_background))
+                                        .child(format!("Approve plan: {}", req.title)),
+                                ),
+                        )
+                        .child(effect_pill("Edit plan".into(), CalloutTone::Accent, palette)),
                 )
                 .child(render_plan_edit_fields(
                     ctrl, palette, editor, req, id_prefix,
@@ -371,14 +522,14 @@ pub fn render_approve_center(
         .iter()
         .map(|r| (r.id, r.is_forget))
         .collect();
-    // Action entries: look up whether each queued request supports "Allow for session"
-    // (e.g. DesktopControl, ShellCommand, HostFileWrite), matching the Chat banner.
-    let session_consent_by_id: HashMap<u64, bool> = ctrl
+    // Action entries: look up action type and whether each queued request supports
+    // "Allow for session" (e.g. DesktopControl, ShellCommand, HostFileWrite).
+    let action_meta_by_id: HashMap<u64, (DestructiveActionType, bool)> = ctrl
         .gates
         .action
         .pending_requests()
         .iter()
-        .map(|r| (r.id, r.action_type.allows_session_consent()))
+        .map(|r| (r.id, (r.action_type, r.action_type.allows_session_consent())))
         .collect();
 
     let mut stack = div()
@@ -386,7 +537,7 @@ pub fn render_approve_center(
         .max_w(px(780.0))
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(10.0))
         .child(
             div()
                 .flex()
@@ -402,15 +553,15 @@ pub fn render_approve_center(
                 )
                 .child(
                     div()
-                        .min_w(px(19.0))
-                        .h(px(19.0))
-                        .px(px(5.0))
+                        .min_w(px(20.0))
+                        .h(px(20.0))
+                        .px(px(6.0))
                         .rounded(px(GestuRadius::PILL))
                         .bg(argb_to_hsla(palette.primary))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(10.0))
+                        .text_size(px(10.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(argb_to_hsla(palette.on_primary))
                         .child(count.to_string()),
@@ -419,14 +570,21 @@ pub fn render_approve_center(
 
     for row in rows {
         let is_forget = forget_by_id.get(&row.id).copied().unwrap_or(false);
-        let allows_session_consent =
-            row.kind == "action" && session_consent_by_id.get(&row.id).copied().unwrap_or(false);
+        let (action_type, allows_session_consent) = if row.kind == "action" {
+            match action_meta_by_id.get(&row.id).copied() {
+                Some((ty, allows)) => (Some(ty), allows),
+                None => (None, false),
+            }
+        } else {
+            (None, false)
+        };
         stack = stack.child(approve_card(
             ctrl,
             palette,
             editor,
             &row,
             is_forget,
+            action_type,
             allows_session_consent,
         ));
     }
@@ -451,16 +609,16 @@ pub fn render_approve_center(
     )
 }
 
-/// One queued request: kind icon + plain-words label, one-line summary,
-/// Approve / Deny. Visual language mirrors chat.rs `approval_banner`
-/// (same container, border, radii, and button shapes); button ids are
-/// unique per entry id so non-head entries stay addressable.
+/// One queued request: semantic icon medallion + plain-words label + effect pill,
+/// recessed detail well (summary & plan steps), and tactile embossed action buttons.
+/// Button ids are unique per entry id so non-head entries stay addressable.
 fn approve_card(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
     editor: &PlanEditorInputs,
     row: &Row,
     is_forget: bool,
+    action_type: Option<DestructiveActionType>,
     allows_session_consent: bool,
 ) -> AnyElement {
     let gates_allow = ctrl.gates.clone();
@@ -484,41 +642,123 @@ fn approve_card(
     let req_edit = plan_req.clone();
     let editor_edit = editor.clone();
 
-    div()
+    let tone = approval_tone(row.kind, action_type, is_forget);
+    let effect = approval_effect_label(row.kind, action_type, is_forget, row.steps.len());
+    let is_destructive_confirm = is_forget
+        || matches!(
+            action_type,
+            Some(DestructiveActionType::HostFileDelete | DestructiveActionType::EmailDelete)
+        );
+    let is_code_detail = row.kind == "root"
+        || matches!(action_type, Some(DestructiveActionType::ShellCommand));
+
+    let detail_well = recessed_well(palette)
         .w_full()
-        .p(px(14.0))
-        .rounded(px(GestuRadius::CARD))
-        .border_1()
-        .border_color(argb_alpha(palette.primary, 0.45))
-        .bg(argb_to_hsla(palette.primary_container))
+        .px(px(GestuSpacing::MD))
+        .py(px(GestuSpacing::CONTROL))
         .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
+        .flex_col()
+        .gap(px(6.0))
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .w_full()
+                .whitespace_normal()
+                .when(is_code_detail, |d| d.font_family("JetBrains Mono"))
+                .text_size(px(if is_code_detail { 12.0 } else { 12.5 }))
+                .line_height(px(18.0))
+                .text_color(argb_to_hsla(palette.on_background))
+                .child(row.summary.clone()),
+        )
+        // S12: plan artifact — numbered steps inside the recessed well.
+        .when(!row.steps.is_empty() && !editing_this, |well| {
+            let mut steps_col = div()
+                .w_full()
+                .pt(px(4.0))
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
+                .gap(px(4.0));
+            for (i, step) in row.steps.iter().take(8).enumerate() {
+                let one_line: String = step.split_whitespace().collect::<Vec<_>>().join(" ");
+                let shown: String = one_line.chars().take(160).collect();
+                steps_col = steps_col.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .min_w(px(18.0))
+                                .h(px(18.0))
+                                .px(px(4.0))
+                                .rounded(px(GestuRadius::SNUG))
+                                .bg(argb_alpha(palette.primary, 0.16))
+                                .border_1()
+                                .border_color(argb_alpha(palette.primary, 0.34))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(palette.primary))
+                                .child(format!("{}", i + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(px(12.0))
+                                .line_height(px(17.0))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child(shown),
+                        ),
+                );
+            }
+            if row.steps.len() > 8 {
+                steps_col = steps_col.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .child(format!("… and {} more", row.steps.len() - 8)),
+                );
+            }
+            well.child(steps_col)
+        });
+
+    approval_card_shell(tone, palette)
+        .w_full()
+        .p(px(16.0))
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
-                        .child(icon(
-                            kind_icon(row.kind),
-                            px(14.0),
-                            argb_to_hsla(palette.on_primary_container),
-                        ))
+                        .gap(px(10.0))
+                        .child(approval_icon_tile(kind_icon(row.kind), tone, palette))
                         .child(
                             div()
-                                .text_size(px(13.5))
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.on_primary_container))
+                                .text_color(argb_to_hsla(palette.on_background))
                                 .child(if is_forget {
                                     "Forget this memory?"
                                 } else {
@@ -526,128 +766,99 @@ fn approve_card(
                                 }),
                         ),
                 )
-                .child(
-                    div()
-                        .w_full()
-                        .whitespace_normal()
-                        .text_size(px(12.5))
-                        .text_color(argb_to_hsla(palette.on_primary_container))
-                        .child(row.summary.clone()),
-                )
-                // S12: plan artifact — numbered steps under the summary.
-                .when(!row.steps.is_empty(), |col| {
-                    let mut steps_col = col.mt(px(4.0)).flex().flex_col().gap(px(2.0));
-                    for (i, step) in row.steps.iter().take(8).enumerate() {
-                        let one_line: String =
-                            step.split_whitespace().collect::<Vec<_>>().join(" ");
-                        let shown: String = one_line.chars().take(160).collect();
-                        steps_col = steps_col.child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(argb_to_hsla(palette.on_primary_container))
-                                .child(format!("{}. {shown}", i + 1)),
-                        );
-                    }
-                    if row.steps.len() > 8 {
-                        steps_col = steps_col.child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(argb_to_hsla(palette.on_primary_container))
-                                .child("…"),
-                        );
-                    }
-                    steps_col
-                })
-                .when(editing_this, |col| {
-                    col.child(render_plan_edit_fields(
-                        ctrl,
-                        palette,
-                        editor,
-                        plan_req.as_ref().expect("editing implies a plan request"),
-                        &id_prefix,
-                    ))
-                }),
+                .child(effect_pill(effect, tone, palette)),
         )
+        .when(!editing_this, |el| el.child(detail_well))
+        .when(editing_this, |el| {
+            el.child(render_plan_edit_fields(
+                ctrl,
+                palette,
+                editor,
+                plan_req.as_ref().expect("editing implies a plan request"),
+                &id_prefix,
+            ))
+        })
         .when(!editing_this, |el| {
+            let allow_variant = if is_destructive_confirm {
+                EmbossedVariant::Danger
+            } else {
+                EmbossedVariant::Primary
+            };
+            let allow_icon = if is_destructive_confirm {
+                Some(IconName::Trash)
+            } else {
+                Some(IconName::Check)
+            };
             el.child(
                 div()
-                    .flex_shrink_0()
+                    .w_full()
+                    .pt(px(2.0))
                     .flex()
                     .flex_row()
+                    .flex_wrap()
+                    .items_center()
                     .gap(px(8.0))
                     .child(
-                        div()
-                            .id(SharedString::from(format!("{id_prefix}-allow")))
-                            .cursor_pointer()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(GestuRadius::SMALL))
-                            .bg(argb_to_hsla(palette.primary))
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(argb_to_hsla(palette.on_primary))
-                            .on_click(move |_, _, app| {
-                                resolve_entry(&gates_allow, &row_allow, true, is_forget);
-                                app.refresh_windows();
-                            })
-                            .child(if is_forget { "Forget" } else { "Approve" }),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{id_prefix}-deny")))
-                            .cursor_pointer()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(GestuRadius::SMALL))
-                            .bg(argb_to_hsla(palette.error_container))
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(argb_to_hsla(palette.on_error_container))
-                            .on_click(move |_, _, app| {
-                                resolve_entry(&gates_deny, &row_deny, false, is_forget);
-                                app.refresh_windows();
-                            })
-                            .child("Deny"),
+                        embossed_button(
+                            SharedString::from(format!("{id_prefix}-allow")),
+                            if is_forget { "Forget" } else { "Approve" },
+                            allow_icon,
+                            allow_variant,
+                            palette,
+                            false,
+                        )
+                        .on_click(move |_, _, app| {
+                            resolve_entry(&gates_allow, &row_allow, true, is_forget);
+                            app.refresh_windows();
+                        }),
                     )
                     .when(row.kind == "action" && allows_session_consent, |btns| {
                         btns.child(
-                            div()
-                                .id(SharedString::from(format!("{id_prefix}-allow-session")))
-                                .cursor_pointer()
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(GestuRadius::SMALL))
-                                .bg(argb_to_hsla(palette.surface_container_high))
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(argb_to_hsla(palette.primary))
-                                .on_click(move |_, _, app| {
-                                    resolve_entry_allow_session(&gates_session, &row_session);
-                                    app.refresh_windows();
-                                })
-                                .child("Allow for session"),
+                            embossed_button(
+                                SharedString::from(format!("{id_prefix}-allow-session")),
+                                "Allow for session",
+                                Some(IconName::ShieldCheck),
+                                EmbossedVariant::Tonal,
+                                palette,
+                                false,
+                            )
+                            .on_click(move |_, _, app| {
+                                resolve_entry_allow_session(&gates_session, &row_session);
+                                app.refresh_windows();
+                            }),
                         )
                     })
                     .when(row.kind == "plan" && plan_req.is_some(), |btns| {
                         btns.child(
-                            div()
-                                .id(SharedString::from(format!("{id_prefix}-edit")))
-                                .cursor_pointer()
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(GestuRadius::SMALL))
-                                .bg(argb_to_hsla(palette.surface_container_high))
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(argb_to_hsla(palette.on_background))
-                                .on_click(move |_, window, app| {
-                                    if let Some(req) = &req_edit {
-                                        editor_edit.begin(window, app, req);
-                                    }
-                                })
-                                .child("Edit"),
+                            embossed_button(
+                                SharedString::from(format!("{id_prefix}-edit")),
+                                "Edit",
+                                Some(IconName::Pencil),
+                                EmbossedVariant::Tonal,
+                                palette,
+                                false,
+                            )
+                            .on_click(move |_, window, app| {
+                                if let Some(req) = &req_edit {
+                                    editor_edit.begin(window, app, req);
+                                }
+                            }),
                         )
-                    }),
+                    })
+                    .child(
+                        embossed_button(
+                            SharedString::from(format!("{id_prefix}-deny")),
+                            "Deny",
+                            Some(IconName::X),
+                            EmbossedVariant::Neutral,
+                            palette,
+                            false,
+                        )
+                        .on_click(move |_, _, app| {
+                            resolve_entry(&gates_deny, &row_deny, false, is_forget);
+                            app.refresh_windows();
+                        }),
+                    ),
             )
         })
         .into_any_element()
@@ -876,5 +1087,40 @@ mod tests {
             steps: Vec::new(),
         };
         assert!(!resolve_entry_allow_session(&gates, &non_action));
+    }
+
+    #[test]
+    fn approval_tones_and_effect_labels_match_semantics() {
+        assert_eq!(approval_tone("root", None, false), CalloutTone::Error);
+        assert_eq!(
+            approval_tone("action", Some(DestructiveActionType::ShellCommand), false),
+            CalloutTone::Error
+        );
+        assert_eq!(
+            approval_tone("action", Some(DestructiveActionType::HostFileDelete), false),
+            CalloutTone::Error
+        );
+        assert_eq!(
+            approval_tone("action", Some(DestructiveActionType::HostFileWrite), false),
+            CalloutTone::Warning
+        );
+        assert_eq!(
+            approval_tone("action", Some(DestructiveActionType::DesktopControl), false),
+            CalloutTone::Warning
+        );
+        assert_eq!(approval_tone("memory", None, true), CalloutTone::Warning);
+        assert_eq!(approval_tone("memory", None, false), CalloutTone::Accent);
+        assert_eq!(approval_tone("plan", None, false), CalloutTone::Accent);
+        assert_eq!(approval_tone("soul", None, false), CalloutTone::Accent);
+
+        assert_eq!(approval_effect_label("root", None, false, 0), "Elevated");
+        assert_eq!(
+            approval_effect_label("action", Some(DestructiveActionType::ShellCommand), false, 0),
+            "Runs command"
+        );
+        assert_eq!(approval_effect_label("plan", None, false, 3), "3 steps");
+        assert_eq!(approval_effect_label("plan", None, false, 1), "1 step");
+        assert_eq!(approval_effect_label("memory", None, true, 0), "Removes memory");
+        assert_eq!(approval_effect_label("memory", None, false, 0), "Saves memory");
     }
 }

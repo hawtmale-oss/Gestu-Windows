@@ -3,8 +3,12 @@ use super::harness::HarnessTab;
 use super::projects::ProjectsCallbacks;
 use crate::icons::{IconName, icon};
 use crate::state::{AppController, AppRoute};
-use crate::theme::{GestuPalette, argb_to_hsla, hairline};
+use crate::theme::{GestuPalette, argb_to_hsla};
 use crate::turn_runtime::write_recover;
+use crate::ui::tokens::{
+    EmbossedVariant, GestuRadius, bar_hairline, embossed_button, embossed_icon_button,
+    recessed_well, style_embossed_surface,
+};
 use gpui_kit::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
     Styled, div, prelude::FluentBuilder as _, px,
@@ -44,31 +48,31 @@ fn button(
     p: &GestuPalette,
     action: impl Fn(&mut App) + 'static,
 ) -> AnyElement {
-    let fg = argb_to_hsla(if active {
-        p.on_secondary_container
+    if label.is_empty() {
+        return embossed_icon_button(id, glyph, 28.0, 14.0, EmbossedVariant::Ghost, active, p)
+            .rounded(px(GestuRadius::SMALL))
+            .on_click(move |_, _, cx| {
+                action(cx);
+                cx.refresh_windows();
+            })
+            .into_any_element();
+    }
+    let variant = if active {
+        EmbossedVariant::Tonal
     } else {
-        p.on_surface_variant
-    });
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .h(px(28.))
-        .px(px(8.))
-        .rounded(px(8.))
-        .cursor_pointer()
+        EmbossedVariant::Ghost
+    };
+    embossed_button(id, label, Some(glyph), variant, p, false)
+        .h(px(28.0))
+        .px(px(9.0))
+        .gap(px(5.0))
+        .rounded(px(GestuRadius::SMALL))
         .flex_shrink_0()
-        .text_size(px(12.))
-        .text_color(fg)
-        .when(active, |b| b.bg(argb_to_hsla(p.secondary_container)))
-        .hover(|b| b.bg(argb_to_hsla(p.surface_container_high)))
+        .text_size(px(12.0))
         .on_click(move |_, _, cx| {
             action(cx);
             cx.refresh_windows();
         })
-        .child(icon(glyph, px(14.), fg))
-        .when(!label.is_empty(), |b| b.child(label))
         .into_any_element()
 }
 
@@ -243,84 +247,109 @@ impl Workspace {
             .w_full()
             .flex_shrink_0()
             .bg(argb_to_hsla(p.surface_container))
-            .border_b_1()
-            .border_color(hairline(p))
             .child(row);
         if picking {
-            let mut list = div()
+            let mut list = recessed_well(p)
                 .id("project-picker-options")
                 .flex()
                 .flex_col()
-                .max_h(px(160.))
+                .gap(px(2.0))
+                .max_h(px(168.))
                 .overflow_y_scroll()
-                .px(px(10.))
-                .pb(px(6.));
+                .mx(px(10.))
+                .mb(px(8.))
+                .p(px(5.));
             let select = callbacks.on_select_project.clone();
             for project in ctrl.projects_snapshot() {
                 let active = selected.as_ref() == Some(&project.id);
                 let c = ctrl.clone();
                 let pick = self.picking.clone();
                 let choose = select.clone();
-                list = list.child(
-                    div()
-                        .id(gpui_kit::SharedString::from(format!(
-                            "pick-project-{}",
-                            project.id
-                        )))
-                        .h(px(30.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.))
-                        .px(px(9.))
-                        .rounded(px(7.))
-                        .text_size(px(12.))
-                        .cursor_pointer()
-                        .text_color(argb_to_hsla(p.on_background))
-                        .hover(|b| b.bg(argb_to_hsla(p.surface_container_high)))
-                        .child(icon(
-                            if active {
-                                IconName::Check
-                            } else {
-                                IconName::Folder
-                            },
-                            px(14.),
-                            argb_to_hsla(p.primary),
-                        ))
-                        .child(project.name)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_color(argb_to_hsla(p.on_surface_variant))
-                                .child(project.root_path),
-                        )
-                        .on_click(move |_, _, cx| {
-                            pick.store(false, Ordering::SeqCst);
-                            open(&c, AppRoute::Projects);
-                            choose(project.id.clone(), cx);
+                let row_el = div()
+                    .id(gpui_kit::SharedString::from(format!(
+                        "pick-project-{}",
+                        project.id
+                    )))
+                    .h(px(30.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .px(px(9.))
+                    .rounded(px(GestuRadius::SMALL))
+                    .text_size(px(12.))
+                    .child(icon(
+                        if active {
+                            IconName::Check
+                        } else {
+                            IconName::Folder
+                        },
+                        px(14.),
+                        argb_to_hsla(if active {
+                            p.on_secondary_container
+                        } else {
+                            p.primary
                         }),
-                );
+                    ))
+                    .child(project.name)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(argb_to_hsla(if active {
+                                p.on_secondary_container
+                            } else {
+                                p.on_surface_variant
+                            }))
+                            .child(project.root_path),
+                    )
+                    .on_click(move |_, _, cx| {
+                        pick.store(false, Ordering::SeqCst);
+                        open(&c, AppRoute::Projects);
+                        choose(project.id.clone(), cx);
+                    });
+                list = list.child(style_embossed_surface(
+                    row_el,
+                    if active {
+                        EmbossedVariant::Tonal
+                    } else {
+                        EmbossedVariant::Ghost
+                    },
+                    p,
+                    false,
+                ));
             }
             let pick = self.picking.clone();
             let c = ctrl.clone();
             let create = callbacks.on_new_project.clone();
-            root = root.child(list.child(button(
-                "picker-add-project",
-                IconName::FolderPlus,
-                "New project",
-                false,
-                p,
-                move |cx| {
-                    pick.store(false, Ordering::SeqCst);
-                    open(&c, AppRoute::Projects);
-                    create(cx);
-                },
-            )));
+            root = root.child(
+                list.child(
+                    div().pt(px(3.0)).child(
+                        embossed_button(
+                            "picker-add-project",
+                            "New project",
+                            Some(IconName::FolderPlus),
+                            EmbossedVariant::Neutral,
+                            p,
+                            false,
+                        )
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .text_size(px(12.0))
+                        .on_click(move |_, _, cx| {
+                            pick.store(false, Ordering::SeqCst);
+                            open(&c, AppRoute::Projects);
+                            create(cx);
+                            cx.refresh_windows();
+                        }),
+                    ),
+                ),
+            );
         }
-        root.into_any_element()
+        root.child(bar_hairline(p)).into_any_element()
     }
 }
 

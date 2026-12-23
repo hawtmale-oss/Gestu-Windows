@@ -1,6 +1,10 @@
 //! Desktop Home. Summary data is local to this Windows profile.
 use super::composer::ComposerMenu;
-use super::tokens::GestuRadius;
+use super::tokens::{
+    CalloutTone, EmbossedVariant, GestuRadius, accent_rule, apply_embossed_rest, callout_box,
+    card_plate, embossed_button, hero_card_plate, modal_backdrop, recessed_well,
+    section_icon_tile, style_embossed_active, style_embossed_hover, style_embossed_surface,
+};
 use crate::icons::icon;
 use crate::state::{AppController, AppRoute, UiNotification};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
@@ -13,8 +17,9 @@ use gestu_storage::models::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::{
-    App, Div, Entity, Focusable as _, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
+    App, BoxShadow, Div, Entity, Focusable as _, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder as _, px,
 };
 use std::sync::{
     Arc, Mutex, Weak,
@@ -416,48 +421,16 @@ pub fn chip(
     p: &GestuPalette,
     action: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let color = if primary {
-        p.on_primary
+    let variant = if primary {
+        EmbossedVariant::Primary
     } else {
-        p.on_background
+        EmbossedVariant::Neutral
     };
-    div()
-        .id(id)
-        .cursor_pointer()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(7.0))
+    embossed_button(id, label, Some(glyph), variant, p, false)
+        .h(px(38.0))
+        .px(px(16.0))
         .rounded(px(GestuRadius::PILL))
-        .px(px(15.0))
-        .py(px(9.0))
-        .border_1()
-        .border_color(if primary {
-            argb_to_hsla(p.primary)
-        } else {
-            hairline(p)
-        })
-        .bg(argb_to_hsla(if primary {
-            p.primary
-        } else {
-            p.surface_container_low
-        }))
-        .hover(|s| {
-            s.bg(if primary {
-                argb_alpha(p.primary, 0.86)
-            } else {
-                argb_to_hsla(p.surface_container_highest)
-            })
-        })
         .text_size(px(13.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(argb_to_hsla(color))
-        .child(icon(
-            glyph,
-            px(16.0),
-            argb_to_hsla(if primary { color } else { p.primary }),
-        ))
-        .child(label)
         .on_click(move |_, win, cx| {
             action(win, cx);
             cx.refresh_windows();
@@ -490,9 +463,15 @@ pub fn setup_choices(ctrl: &Arc<AppController>, p: &GestuPalette) -> Div {
                   detail: String,
                   recommended: bool,
                   action: Box<dyn Fn() + 'static>| {
+        let pal = *p;
         let accent = argb_to_hsla(p.primary);
-        let hover = argb_to_hsla(p.surface_container_highest);
-        div()
+        let focus_border = argb_to_hsla(p.primary);
+        let plate = if recommended {
+            hero_card_plate(p)
+        } else {
+            card_plate(p)
+        };
+        plate
             .id(id)
             .cursor_pointer()
             .flex()
@@ -501,30 +480,25 @@ pub fn setup_choices(ctrl: &Arc<AppController>, p: &GestuPalette) -> Div {
             .px(px(17.))
             .py(px(15.))
             .w_full()
-            .rounded(px(17.))
-            .border_1()
-            .border_color(if recommended {
-                argb_alpha(p.primary, 0.56)
-            } else {
-                hairline(p)
+            .hover(move |s| {
+                if recommended {
+                    s.border_color(argb_alpha(pal.primary, 0.78)).shadow(vec![
+                        BoxShadow::new(px(0.0), px(6.0), argb_alpha(pal.primary, 0.22))
+                            .blur_radius(px(22.0)),
+                        BoxShadow::new(
+                            px(0.0),
+                            px(4.0),
+                            argb_alpha(0xFF00_0000, if pal.dark { 0.38 } else { 0.14 }),
+                        )
+                        .blur_radius(px(14.0)),
+                    ])
+                } else {
+                    style_embossed_hover(s, EmbossedVariant::Neutral, &pal)
+                }
             })
-            .bg(if recommended {
-                argb_alpha(p.primary, 0.07)
-            } else {
-                argb_to_hsla(p.surface_container_low)
-            })
-            .hover(move |s| s.bg(hover))
-            .child(
-                div()
-                    .size(px(38.))
-                    .flex_shrink_0()
-                    .rounded(px(12.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(argb_alpha(p.primary, 0.11))
-                    .child(icon(glyph, px(19.), accent)),
-            )
+            .active(move |s| style_embossed_active(s, EmbossedVariant::Neutral, &pal))
+            .focus_visible(move |s| s.border_color(focus_border))
+            .child(section_icon_tile(glyph, 38.0, 19.0, p))
             .child(
                 div()
                     .flex_1()
@@ -544,14 +518,18 @@ pub fn setup_choices(ctrl: &Arc<AppController>, p: &GestuPalette) -> Div {
                             .child(title)
                             .when(recommended, |row| {
                                 row.child(
-                                    div()
-                                        .rounded(px(10.))
-                                        .px(px(8.))
-                                        .py(px(2.))
-                                        .bg(argb_alpha(p.primary, 0.14))
-                                        .text_color(accent)
-                                        .text_size(px(11.))
-                                        .child("Recommended"),
+                                    apply_embossed_rest(
+                                        div()
+                                            .rounded(px(GestuRadius::PILL))
+                                            .px(px(8.))
+                                            .py(px(2.))
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                        EmbossedVariant::Primary,
+                                        p,
+                                        false,
+                                    )
+                                    .child("Recommended"),
                                 )
                             }),
                     )
@@ -581,12 +559,13 @@ pub fn setup_choices(ctrl: &Arc<AppController>, p: &GestuPalette) -> Div {
         }),
     ));
     if private {
-        return panel.child(
-            div()
-                .text_size(px(13.))
-                .text_color(argb_to_hsla(p.on_surface_variant))
-                .child("Total Privacy is on. Remote providers and Gestu Cloud are off."),
-        );
+        return panel.child(callout_box(
+            CalloutTone::Info,
+            Some(IconName::ShieldCheck),
+            None,
+            "Total Privacy is on. Remote providers and Gestu Cloud are off.",
+            p,
+        ));
     }
     let api = ctrl.clone();
     panel = panel.child(choice("setup-api", IconName::Key, "Use my API key",
@@ -603,31 +582,34 @@ pub fn setup_choices(ctrl: &Arc<AppController>, p: &GestuPalette) -> Div {
             Box::new(move || cloud.select_free_cloud()),
         ));
     } else {
-        panel = panel.child(
-            div()
-                .text_size(px(13.))
-                .text_color(argb_to_hsla(p.on_surface_variant))
-                .child(format!(
-                    "{} · Continue with local AI, your API key or monthly Pro.",
-                    ctrl.free_cloud.status_label()
-                )),
-        );
+        panel = panel.child(callout_box(
+            CalloutTone::Info,
+            Some(IconName::Cloud),
+            None,
+            format!(
+                "{} · Continue with local AI, your API key or monthly Pro.",
+                ctrl.free_cloud.status_label()
+            ),
+            p,
+        ));
     }
     let plans = ctrl.clone();
     panel.child(
-        div()
-            .id("setup-plans")
-            .cursor_pointer()
-            .flex()
-            .justify_center()
-            .py(px(8.))
-            .text_size(px(13.))
-            .text_color(argb_to_hsla(p.primary))
-            .child("View plans or activate Pro")
+        div().flex().justify_center().pt(px(4.)).child(
+            embossed_button(
+                "setup-plans",
+                "View plans or activate Pro",
+                Some(IconName::Sparkles),
+                EmbossedVariant::Ghost,
+                p,
+                false,
+            )
+            .rounded(px(GestuRadius::PILL))
             .on_click(move |_, _, cx| {
                 let _ = plans.ui_tx.send(UiNotification::OpenPlans);
                 cx.refresh_windows();
             }),
+        ),
     )
 }
 
@@ -716,70 +698,124 @@ pub fn content(
     ] {
         let ctrl = ctrl.clone();
         let input = composer.clone();
-        shortcuts = shortcuts.child(
-            div()
-                .id(id)
-                .cursor_pointer()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(7.0))
-                .w(px(89.0))
-                .py(px(7.0))
-                .rounded(px(15.0))
-                .hover(|s| s.bg(argb_to_hsla(p.surface_container)))
-                .child(
-                    div()
-                        .relative()
-                        .size(px(39.0))
-                        .rounded(px(20.0))
-                        .bg(argb_alpha(tint, 0.12))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(glyph, px(19.0), argb_to_hsla(tint)))
-                        .when(id == "home-activity" && w.badge > 0, |e| {
-                            e.child(
-                                div()
-                                    .absolute()
-                                    .right(px(-5.))
-                                    .top(px(-3.))
-                                    .rounded(px(10.))
-                                    .px(px(5.))
-                                    .text_size(px(10.))
-                                    .bg(argb_to_hsla(p.primary))
-                                    .text_color(argb_to_hsla(p.on_primary))
-                                    .child(w.badge.min(99).to_string()),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(argb_to_hsla(p.on_background))
-                        .child(label),
-                )
-                .on_click(move |_, win, cx| {
-                    if let Some(route) = route {
-                        *write_recover(&ctrl.active_route) = route;
-                    } else {
-                        add_draft(
-                            &input,
-                            "Give me a briefing on my focus, upcoming tasks and open commitments.",
-                            win,
-                            cx,
-                        );
-                        let k = format!("home.briefing.{}", Local::now().date_naive());
-                        let s = ctrl.settings.raw();
-                        s.put_long(&k, s.get_long(&k).unwrap_or(0).saturating_add(1));
-                        *lock_recover(&ctrl.home.cache) = None;
-                    }
-                    cx.refresh_windows();
-                }),
-        );
+        let tile_base = div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.0))
+            .w(px(92.0))
+            .py(px(10.0))
+            .rounded(px(GestuRadius::CARD))
+            .child(
+                div()
+                    .relative()
+                    .size(px(39.0))
+                    .rounded(px(13.0))
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(argb_alpha(tint, if p.dark { 0.22 } else { 0.18 }), 0.0),
+                        linear_color_stop(argb_alpha(tint, if p.dark { 0.09 } else { 0.07 }), 1.0),
+                    ))
+                    .border_1()
+                    .border_color(argb_alpha(tint, if p.is_oled() { 0.44 } else { 0.34 }))
+                    .shadow(vec![
+                        BoxShadow::new(
+                            px(0.0),
+                            px(1.75),
+                            argb_alpha(0xFFFF_FFFF, if p.dark { 0.15 } else { 0.62 }),
+                        )
+                        .blur_radius(px(0.75))
+                        .inset(),
+                    ])
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(glyph, px(19.0), argb_to_hsla(tint)))
+                    .when(id == "home-activity" && w.badge > 0, |e| {
+                        e.child(
+                            div()
+                                .absolute()
+                                .right(px(-6.))
+                                .top(px(-4.))
+                                .rounded(px(GestuRadius::PILL))
+                                .px(px(5.5))
+                                .py(px(1.0))
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::BOLD)
+                                .bg(argb_to_hsla(p.primary))
+                                .text_color(argb_to_hsla(p.on_primary))
+                                .shadow(vec![
+                                    BoxShadow::new(px(0.0), px(1.5), argb_alpha(p.primary, 0.45))
+                                        .blur_radius(px(4.0)),
+                                ])
+                                .child(w.badge.min(99).to_string()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(argb_to_hsla(p.on_background))
+                    .child(label),
+            )
+            .on_click(move |_, win, cx| {
+                if let Some(route) = route {
+                    *write_recover(&ctrl.active_route) = route;
+                } else {
+                    add_draft(
+                        &input,
+                        "Give me a briefing on my focus, upcoming tasks and open commitments.",
+                        win,
+                        cx,
+                    );
+                    let k = format!("home.briefing.{}", Local::now().date_naive());
+                    let s = ctrl.settings.raw();
+                    s.put_long(&k, s.get_long(&k).unwrap_or(0).saturating_add(1));
+                    *lock_recover(&ctrl.home.cache) = None;
+                }
+                cx.refresh_windows();
+            });
+        shortcuts = shortcuts.child(style_embossed_surface(
+            tile_base,
+            EmbossedVariant::Neutral,
+            p,
+            false,
+        ));
     }
     let summary = week_card(ctrl, p, w, false);
+    let change_service_pill = style_embossed_surface(
+        div()
+            .id("home-change-service")
+            .h(px(28.0))
+            .px(px(12.0))
+            .rounded(px(GestuRadius::PILL))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(12.))
+            .text_color(argb_to_hsla(p.on_surface_variant))
+            .child(service)
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(argb_to_hsla(p.primary))
+                    .child("Change service"),
+            )
+            .child(icon(
+                IconName::ChevronDown,
+                px(12.),
+                argb_to_hsla(p.primary),
+            ))
+            .on_click(move |_, _, cx| {
+                c.set_composer_menu(Some(ComposerMenu::Model));
+                cx.refresh_windows();
+            }),
+        EmbossedVariant::Ghost,
+        p,
+        false,
+    );
     div()
         .w_full()
         .max_w(px(760.))
@@ -789,28 +825,12 @@ pub fn content(
         .gap(px(15.))
         .child(
             div()
-                .id("home-change-service")
-                .cursor_pointer()
                 .flex()
+                .flex_col()
                 .items_center()
-                .gap(px(6.))
-                .text_size(px(12.))
-                .text_color(argb_to_hsla(p.on_surface_variant))
-                .child(service)
-                .child(
-                    div()
-                        .text_color(argb_to_hsla(p.primary))
-                        .child("Change service"),
-                )
-                .child(icon(
-                    IconName::ChevronDown,
-                    px(12.),
-                    argb_to_hsla(p.primary),
-                ))
-                .on_click(move |_, _, cx| {
-                    c.set_composer_menu(Some(ComposerMenu::Model));
-                    cx.refresh_windows();
-                }),
+                .gap(px(8.0))
+                .child(change_service_pill)
+                .child(accent_rule(p, 44.0)),
         )
         .when(
             !ctrl.voice_mode() || ctrl.capture.waiting.load(Ordering::SeqCst),
@@ -822,20 +842,22 @@ fn week_card(ctrl: &Arc<AppController>, p: &GestuPalette, w: Week, open: bool) -
     let active = w.days.iter().filter(|day| **day).count();
     let today = Local::now().date_naive();
     let toggle = ctrl.clone();
-    let mut summary = div()
+    let card_shell = if open {
+        hero_card_plate(p)
+    } else {
+        card_plate(p)
+    };
+    let mut summary = card_shell
         .w_full()
         .max_w(px(608.0))
         .flex()
         .flex_col()
-        .rounded(px(18.0))
-        .border_1()
-        .border_color(hairline(p))
-        .bg(argb_to_hsla(p.surface_container_low))
+        .overflow_hidden()
         .child(
             div()
                 .id(if open { "week-heading" } else { "home-week" })
                 .cursor_pointer()
-                .rounded(px(17.0))
+                .rounded_t(px(GestuRadius::CARD))
                 .px(px(17.))
                 .py(px(13.))
                 .flex()
@@ -843,12 +865,9 @@ fn week_card(ctrl: &Arc<AppController>, p: &GestuPalette, w: Week, open: bool) -
                 .flex_wrap()
                 .items_center()
                 .gap(px(12.))
-                .hover(|s| s.bg(argb_to_hsla(p.surface_container)))
-                .child(icon(
-                    IconName::CalendarCheck,
-                    px(18.),
-                    argb_to_hsla(p.primary),
-                ))
+                .hover(|s| s.bg(argb_alpha(p.on_background, 0.04)))
+                .active(|s| s.bg(argb_alpha(p.on_background, 0.08)))
+                .child(section_icon_tile(IconName::CalendarCheck, 34.0, 17.0, p))
                 .child(
                     div()
                         .flex_1()
@@ -884,24 +903,30 @@ fn week_card(ctrl: &Arc<AppController>, p: &GestuPalette, w: Week, open: bool) -
                         .children((0..7).map(|i| {
                             let date = today - chrono::Days::new(6 - i as u64);
                             let hit = w.days[i];
-                            div()
-                                .size(px(26.))
-                                .rounded(px(8.))
-                                .flex()
-                                .justify_center()
-                                .items_center()
-                                .border_1()
-                                .border_color(argb_alpha(p.primary, if i == 6 { 0.7 } else { 0.0 }))
-                                .bg(argb_to_hsla(if hit {
-                                    p.primary
-                                } else {
-                                    p.surface_container_high
-                                }))
-                                .text_color(argb_to_hsla(if hit {
-                                    p.on_primary
-                                } else {
-                                    p.on_surface_variant
-                                }))
+                            let day_box = if hit {
+                                apply_embossed_rest(
+                                    div()
+                                        .size(px(26.))
+                                        .rounded(px(GestuRadius::SMALL))
+                                        .flex()
+                                        .justify_center()
+                                        .items_center()
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                    EmbossedVariant::Primary,
+                                    p,
+                                    false,
+                                )
+                            } else {
+                                recessed_well(p)
+                                    .size(px(26.))
+                                    .rounded(px(GestuRadius::SMALL))
+                                    .flex()
+                                    .justify_center()
+                                    .items_center()
+                                    .text_color(argb_to_hsla(p.on_surface_variant))
+                            };
+                            day_box
+                                .when(i == 6, |el| el.border_color(argb_alpha(p.primary, 0.78)))
                                 .text_size(px(11.5))
                                 .child(date.day().to_string())
                         })),
@@ -980,19 +1005,16 @@ fn week_card(ctrl: &Arc<AppController>, p: &GestuPalette, w: Week, open: bool) -
                 .id(if open { "week-resume" } else { "home-resume" })
                 .cursor_pointer()
                 .px(px(17.))
-                .py(px(13.))
+                .py(px(12.))
                 .flex()
                 .items_center()
                 .gap(px(12.))
                 .border_t_1()
                 .border_color(hairline(p))
-                .rounded_b(px(17.))
-                .hover(|s| s.bg(argb_to_hsla(p.surface_container)))
-                .child(icon(
-                    IconName::MessageSquare,
-                    px(18.),
-                    argb_to_hsla(p.primary),
-                ))
+                .rounded_b(px(GestuRadius::CARD))
+                .hover(|s| s.bg(argb_alpha(p.on_background, 0.04)))
+                .active(|s| s.bg(argb_alpha(p.on_background, 0.08)))
+                .child(section_icon_tile(IconName::MessageSquare, 32.0, 15.0, p))
                 .child(
                     div()
                         .text_size(px(13.))
@@ -1023,12 +1045,9 @@ fn week_card(ctrl: &Arc<AppController>, p: &GestuPalette, w: Week, open: bool) -
 
 pub fn week_overlay(ctrl: &Arc<AppController>, p: &GestuPalette) -> impl IntoElement {
     let close = ctrl.clone();
-    div()
+    modal_backdrop(p)
         .id("week-overlay")
-        .absolute()
-        .inset_0()
         .occlude()
-        .bg(argb_alpha(0xff000000, 0.54))
         .p(px(18.))
         .flex()
         .flex_col()

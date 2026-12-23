@@ -18,12 +18,12 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 
-use crate::icons::IconName;
+use crate::icons::{IconName, icon};
 use crate::state::{AppController, UiNotification};
 use crate::subscription_auth_flow::SiwcFlowStatus;
-use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
+use crate::theme::{GestuPalette, argb_to_hsla, hairline};
 use crate::turn_runtime::read_recover;
-use crate::ui::tokens::GestuRadius;
+use crate::ui::tokens::{CalloutTone, GestuRadius, callout_shell, recessed_well};
 
 use super::SettingsInputs;
 use super::components::{
@@ -124,18 +124,29 @@ pub(super) fn render(
 
             if total_privacy {
                 card = card.child(
-                    div()
+                    callout_shell(CalloutTone::Error, palette)
                         .w_full()
                         .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(GestuRadius::CONTROL))
-                        .border_1()
-                        .border_color(argb_alpha(palette.error, 0.35))
-                        .bg(argb_to_hsla(palette.error_container))
-                        .text_size(px(12.0))
-                        .text_color(argb_to_hsla(palette.on_error_container))
+                        .py(px(9.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icon(
+                            IconName::ShieldAlert,
+                            px(15.0),
+                            argb_to_hsla(palette.error),
+                        ))
                         .child(
-                            "Total Privacy Mode is active — cloud subscription sign-ins, refreshes, and remote calls are blocked.",
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(argb_to_hsla(palette.on_error_container))
+                                .child(
+                                    "Total Privacy Mode is active — cloud subscription sign-ins, refreshes, and remote calls are blocked.",
+                                ),
                         ),
                 );
             }
@@ -358,14 +369,24 @@ fn render_openai_siwc_section(
             },
             |el, (msg, is_err)| {
                 el.child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(if is_err {
-                            argb_to_hsla(palette.error)
+                    callout_shell(
+                        if is_err {
+                            CalloutTone::Error
                         } else {
-                            argb_to_hsla(palette.on_surface_variant)
-                        })
-                        .child(msg),
+                            CalloutTone::Info
+                        },
+                        palette,
+                    )
+                    .w_full()
+                    .px(px(11.0))
+                    .py(px(8.0))
+                    .text_size(px(12.0))
+                    .text_color(if is_err {
+                        argb_to_hsla(palette.on_error_container)
+                    } else {
+                        argb_to_hsla(palette.on_background)
+                    })
+                    .child(msg),
                 )
             },
         )
@@ -583,13 +604,9 @@ fn render_cli_bridges_section(
             let c_login = ctrl.clone();
             let c_copy = ctrl.clone();
 
-            div()
+            recessed_well(palette)
                 .w_full()
                 .p(px(10.0))
-                .rounded(px(GestuRadius::CONTROL))
-                .border_1()
-                .border_color(line)
-                .bg(argb_to_hsla(palette.surface_container_low))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))

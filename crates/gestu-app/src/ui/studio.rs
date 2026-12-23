@@ -26,8 +26,9 @@ use crate::ui::dynamic_ui::{
     DynamicUiStore, UiCallbackFn, parse_gestu_ui, render_gestu_ui_preview,
 };
 use crate::ui::tokens::{
-    GestuRadius, GestuSemantics, GestuSpacing, card_plate, page_header, pro_glow_card_plate,
-    row_icon_tile,
+    CalloutTone, EmbossedVariant, GestuRadius, GestuSemantics, GestuSpacing, callout_shell,
+    card_plate, embossed_button, embossed_chip, embossed_icon_button, hero_card_plate, page_header,
+    recessed_well, row_icon_tile, section_icon_tile,
 };
 
 // ---------------------------------------------------------------------------
@@ -1683,53 +1684,12 @@ fn mode_pill(
     palette: &GestuPalette,
     on_click: impl Fn(&mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .cursor_pointer()
+    embossed_chip(id, label, Some(ic), selected, false, palette)
+        .h(px(34.0))
         .px(px(13.0))
-        .py(px(7.0))
         .rounded(px(GestuRadius::PILL))
-        .bg(if selected {
-            argb_to_hsla(palette.secondary_container)
-        } else {
-            argb_to_hsla(palette.surface_container)
-        })
-        .border_1()
-        .border_color(if selected {
-            argb_alpha(palette.secondary, 0.55)
-        } else {
-            hairline(palette)
-        })
-        .hover(|s| s.opacity(0.92))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
+        .text_size(px(12.5))
         .on_click(move |_, _, app| on_click(app))
-        .child(icon(
-            ic,
-            px(14.0),
-            if selected {
-                argb_to_hsla(palette.on_secondary_container)
-            } else {
-                argb_to_hsla(palette.primary)
-            },
-        ))
-        .child(
-            div()
-                .text_size(px(12.5))
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if selected {
-                    argb_to_hsla(palette.on_secondary_container)
-                } else {
-                    argb_to_hsla(palette.on_background)
-                })
-                .child(label.into()),
-        )
 }
 
 // ---------------------------------------------------------------------------
@@ -1744,7 +1704,6 @@ fn render_dashboards_mode(
 ) -> impl IntoElement {
     let ctrl_wb = ctrl.clone();
     let ctrl_pg = ctrl.clone();
-    let line = hairline(palette);
 
     let all_dash_tools: Vec<&InteractiveTemplate> = STUDIO_TEMPLATES
         .iter()
@@ -1765,9 +1724,9 @@ fn render_dashboards_mode(
         .flex()
         .flex_col()
         .gap(px(GestuSpacing::LG))
-        // Adaptive Whiteboard Hero Card (pro_glow_card_plate)
+        // Adaptive Whiteboard Hero Card (hero_card_plate)
         .child(
-            pro_glow_card_plate(palette)
+            hero_card_plate(palette)
                 .w_full()
                 .min_w_0()
                 .p(px(GestuSpacing::LG))
@@ -1791,7 +1750,7 @@ fn render_dashboards_mode(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(GestuSpacing::MD))
-                                .child(row_icon_tile(palette, IconName::WandSparkles))
+                                .child(section_icon_tile(IconName::WandSparkles, 38.0, 18.0, palette))
                                 .child(
                                     div()
                                         .flex_1()
@@ -1822,6 +1781,8 @@ fn render_dashboards_mode(
                                 .py(px(3.0))
                                 .rounded(px(GestuRadius::PILL))
                                 .bg(argb_to_hsla(palette.primary_container))
+                                .border_1()
+                                .border_color(argb_alpha(palette.primary, 0.38))
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(argb_to_hsla(palette.on_primary_container))
@@ -1835,34 +1796,23 @@ fn render_dashboards_mode(
                         .flex_row()
                         .items_center()
                         .child(
-                            div()
-                                .id("studio-launch-whiteboard")
-                                .cursor_pointer()
-                                .px(px(14.0))
-                                .py(px(8.0))
-                                .rounded(px(GestuRadius::PILL))
-                                .bg(argb_to_hsla(palette.primary))
-                                .hover(|s| s.opacity(0.90))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.on_primary))
-                                .on_click(move |_, _, app| {
-                                    launch_studio_prompt_in_chat(
-                                        &ctrl_wb,
-                                        build_adaptive_whiteboard_prompt(None, None),
-                                        app,
-                                    );
-                                })
-                                .child(icon(
-                                    IconName::Sparkles,
-                                    px(14.0),
-                                    argb_to_hsla(palette.on_primary),
-                                ))
-                                .child("Launch Adaptive Whiteboard"),
+                            embossed_button(
+                                "studio-launch-whiteboard",
+                                "Launch Adaptive Whiteboard",
+                                Some(IconName::Sparkles),
+                                EmbossedVariant::Primary,
+                                palette,
+                                false,
+                            )
+                            .rounded(px(GestuRadius::PILL))
+                            .px(px(15.0))
+                            .on_click(move |_, _, app| {
+                                launch_studio_prompt_in_chat(
+                                    &ctrl_wb,
+                                    build_adaptive_whiteboard_prompt(None, None),
+                                    app,
+                                );
+                            }),
                         ),
                 ),
         )
@@ -1947,23 +1897,21 @@ fn render_dashboards_mode(
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(
-                                    div()
-                                        .id("studio-pg-dec")
-                                        .cursor_pointer()
-                                        .px(px(9.0))
-                                        .py(px(3.0))
-                                        .rounded(px(GestuRadius::SNUG))
-                                        .bg(argb_to_hsla(palette.surface_container_high))
-                                        .hover(|s| s.opacity(0.85))
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .on_click(|_, _, app| {
-                                            let mut st = lock_recover(&studio_state());
-                                            st.playground_budget =
-                                                (st.playground_budget - 500).max(500);
-                                            app.refresh_windows();
-                                        })
-                                        .child("−"),
+                                    embossed_icon_button(
+                                        "studio-pg-dec",
+                                        IconName::Minus,
+                                        28.0,
+                                        14.0,
+                                        EmbossedVariant::Neutral,
+                                        false,
+                                        palette,
+                                    )
+                                    .on_click(|_, _, app| {
+                                        let mut st = lock_recover(&studio_state());
+                                        st.playground_budget =
+                                            (st.playground_budget - 500).max(500);
+                                        app.refresh_windows();
+                                    }),
                                 )
                                 .child(
                                     div()
@@ -1974,32 +1922,29 @@ fn render_dashboards_mode(
                                         .child(format!("${budget}/mo")),
                                 )
                                 .child(
-                                    div()
-                                        .id("studio-pg-inc")
-                                        .cursor_pointer()
-                                        .px(px(9.0))
-                                        .py(px(3.0))
-                                        .rounded(px(GestuRadius::SNUG))
-                                        .bg(argb_to_hsla(palette.surface_container_high))
-                                        .hover(|s| s.opacity(0.85))
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .on_click(|_, _, app| {
-                                            let mut st = lock_recover(&studio_state());
-                                            st.playground_budget =
-                                                (st.playground_budget + 500).min(10_000);
-                                            app.refresh_windows();
-                                        })
-                                        .child("+"),
+                                    embossed_icon_button(
+                                        "studio-pg-inc",
+                                        IconName::Plus,
+                                        28.0,
+                                        14.0,
+                                        EmbossedVariant::Neutral,
+                                        false,
+                                        palette,
+                                    )
+                                    .on_click(|_, _, app| {
+                                        let mut st = lock_recover(&studio_state());
+                                        st.playground_budget =
+                                            (st.playground_budget + 500).min(10_000);
+                                        app.refresh_windows();
+                                    }),
                                 ),
                         ),
                 )
                 .child(
-                    div()
+                    recessed_well(palette)
                         .w_full()
-                        .h(px(6.0))
+                        .h(px(7.0))
                         .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(palette.surface_container_highest))
                         .overflow_hidden()
                         .child(
                             div()
@@ -2034,73 +1979,47 @@ fn render_dashboards_mode(
                         .items_center()
                         .gap(px(GestuSpacing::SM))
                         .child(
-                            div()
-                                .id("studio-pg-run-node")
-                                .cursor_pointer()
-                                .px(px(12.0))
-                                .py(px(7.0))
-                                .rounded(px(GestuRadius::CONTROL))
-                                .bg(argb_to_hsla(palette.surface_container))
-                                .border_1()
-                                .border_color(line)
-                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(argb_to_hsla(palette.on_background))
-                                .on_click(|_, _, app| {
-                                    let mut st = lock_recover(&studio_state());
-                                    st.preview = Some(ActivePreview {
-                                        key: "studio-playground".to_string(),
-                                        title: "Reactive Budget Sandbox".to_string(),
-                                        category: "Playground".to_string(),
-                                        description: "Zero-latency local gestu-ui calculator"
-                                            .to_string(),
-                                        node_json: REACTIVE_PLAYGROUND_DEMO_JSON.to_string(),
-                                        widget_html: None,
-                                        source_kind: "REACTIVE PLAYGROUND",
-                                    });
-                                    st.show_source = false;
-                                    app.refresh_windows();
-                                })
-                                .child(icon(
-                                    IconName::Play,
-                                    px(12.5),
-                                    argb_to_hsla(palette.primary),
-                                ))
-                                .child("Run Local Calc Node"),
+                            embossed_button(
+                                "studio-pg-run-node",
+                                "Run Local Calc Node",
+                                Some(IconName::Play),
+                                EmbossedVariant::Neutral,
+                                palette,
+                                false,
+                            )
+                            .h(px(32.0))
+                            .on_click(|_, _, app| {
+                                let mut st = lock_recover(&studio_state());
+                                st.preview = Some(ActivePreview {
+                                    key: "studio-playground".to_string(),
+                                    title: "Reactive Budget Sandbox".to_string(),
+                                    category: "Playground".to_string(),
+                                    description: "Zero-latency local gestu-ui calculator"
+                                        .to_string(),
+                                    node_json: REACTIVE_PLAYGROUND_DEMO_JSON.to_string(),
+                                    widget_html: None,
+                                    source_kind: "REACTIVE PLAYGROUND",
+                                });
+                                st.show_source = false;
+                                app.refresh_windows();
+                            }),
                         )
                         .child(
-                            div()
-                                .id("studio-pg-generate-ai")
-                                .cursor_pointer()
-                                .px(px(12.0))
-                                .py(px(7.0))
-                                .rounded(px(GestuRadius::CONTROL))
-                                .bg(argb_to_hsla(palette.primary_container))
-                                .hover(|s| s.opacity(0.90))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.on_primary_container))
-                                .on_click(move |_, _, app| {
-                                    let prompt = format!(
-                                        "Build an interactive personal expense tracker in gestu-ui with a monthly budget target of ${budget}, daily spend allowance breakdown, category progress bars, an add-expense form, and a recent transaction table with summary metrics."
-                                    );
-                                    launch_studio_prompt_in_chat(&ctrl_pg, prompt, app);
-                                })
-                                .child(icon(
-                                    IconName::Sparkles,
-                                    px(12.5),
-                                    argb_to_hsla(palette.on_primary_container),
-                                ))
-                                .child(format!("Generate ${budget} Tracker with AI")),
+                            embossed_button(
+                                "studio-pg-generate-ai",
+                                format!("Generate ${budget} Tracker with AI"),
+                                Some(IconName::Sparkles),
+                                EmbossedVariant::Primary,
+                                palette,
+                                false,
+                            )
+                            .h(px(32.0))
+                            .on_click(move |_, _, app| {
+                                let prompt = format!(
+                                    "Build an interactive personal expense tracker in gestu-ui with a monthly budget target of ${budget}, daily spend allowance breakdown, category progress bars, an add-expense form, and a recent transaction table with summary metrics."
+                                );
+                                launch_studio_prompt_in_chat(&ctrl_pg, prompt, app);
+                            }),
                         ),
                 ),
         )
@@ -2119,56 +2038,18 @@ fn render_dashboards_mode(
                     } else {
                         cat.label().to_string()
                     };
-                    div()
-                        .id(SharedString::from(format!("studio-cat-{:?}", cat)))
-                        .cursor_pointer()
-                        .px(px(11.0))
-                        .py(px(6.0))
-                        .rounded(px(GestuRadius::CHIP))
-                        .bg(if selected {
-                            argb_to_hsla(palette.secondary_container)
-                        } else {
-                            argb_to_hsla(palette.surface_container)
-                        })
-                        .border_1()
-                        .border_color(if selected {
-                            argb_alpha(palette.secondary, 0.50)
-                        } else {
-                            line
-                        })
-                        .hover(|s| s.opacity(0.92))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .on_click(move |_, _, app| {
-                            lock_recover(&studio_state()).category_filter = cat;
-                            app.refresh_windows();
-                        })
-                        .child(icon(
-                            cat.icon(),
-                            px(12.5),
-                            if selected {
-                                argb_to_hsla(palette.on_secondary_container)
-                            } else {
-                                argb_to_hsla(palette.primary)
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if selected {
-                                    argb_to_hsla(palette.on_secondary_container)
-                                } else {
-                                    argb_to_hsla(palette.on_background)
-                                })
-                                .child(label),
-                        )
+                    embossed_chip(
+                        SharedString::from(format!("studio-cat-{:?}", cat)),
+                        label,
+                        Some(cat.icon()),
+                        selected,
+                        false,
+                        palette,
+                    )
+                    .on_click(move |_, _, app| {
+                        lock_recover(&studio_state()).category_filter = cat;
+                        app.refresh_windows();
+                    })
                 })),
         )
         // 2-Column Template Grid
@@ -2180,14 +2061,11 @@ fn playground_metric_tile(
     value: &str,
     palette: &GestuPalette,
 ) -> impl IntoElement {
-    div()
+    recessed_well(palette)
         .flex_1()
         .min_w_0()
         .p(px(10.0))
         .rounded(px(GestuRadius::CHIP))
-        .bg(argb_to_hsla(palette.surface_container))
-        .border_1()
-        .border_color(hairline(palette))
         .flex()
         .flex_col()
         .gap(px(2.0))
@@ -2230,26 +2108,18 @@ fn render_roleplay_mode(
         .unwrap_or_else(|| blank_seed.to_string());
 
     let input_box = if let Some(ent) = rp_entity.clone() {
-        div()
+        recessed_well(palette)
             .w_full()
-            .rounded(px(GestuRadius::CONTROL))
-            .bg(argb_to_hsla(palette.surface_container))
-            .border_1()
-            .border_color(line)
             .px(px(10.0))
             .py(px(4.0))
             .child(Input::new(&ent).appearance(false).bordered(false))
             .into_any_element()
     } else {
         let seed_init = blank_seed.to_string();
-        div()
+        recessed_well(palette)
             .id("studio-rp-input-init")
             .w_full()
             .cursor_text()
-            .rounded(px(GestuRadius::CONTROL))
-            .bg(argb_to_hsla(palette.surface_container))
-            .border_1()
-            .border_color(line)
             .px(px(10.0))
             .py(px(8.0))
             .text_size(px(13.0))
@@ -2339,42 +2209,30 @@ fn render_roleplay_mode(
                         .gap(px(6.0))
                         .children(ROLEPLAY_SEEDS.iter().copied().enumerate().map(|(idx, seed)| {
                             let is_sel = live_text.trim() == seed;
-                            div()
-                                .id(SharedString::from(format!("studio-rp-seed-{idx}")))
-                                .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(GestuRadius::PILL))
-                                .bg(if is_sel {
-                                    argb_to_hsla(palette.secondary_container)
-                                } else {
-                                    argb_to_hsla(palette.surface_container)
-                                })
-                                .border_1()
-                                .border_color(if is_sel {
-                                    argb_alpha(palette.secondary, 0.50)
-                                } else {
-                                    line
-                                })
-                                .text_size(px(11.5))
-                                .text_color(if is_sel {
-                                    argb_to_hsla(palette.on_secondary_container)
-                                } else {
-                                    argb_to_hsla(palette.on_background)
-                                })
-                                .on_click(move |_, window, app| {
-                                    lock_recover(&studio_state()).blank_roleplay_seed =
-                                        seed.to_string();
-                                    ROLEPLAY_INPUT_ENTITY.with(|slot| {
-                                        if let Some(ent) = slot.borrow().as_ref() {
-                                            ent.update(app, |st, cx_in| {
-                                                st.set_value(seed, window, cx_in)
-                                            });
-                                        }
-                                    });
-                                    app.refresh_windows();
-                                })
-                                .child(seed)
+                            let _ = line;
+                            embossed_chip(
+                                SharedString::from(format!("studio-rp-seed-{idx}")),
+                                seed,
+                                None,
+                                is_sel,
+                                false,
+                                palette,
+                            )
+                            .h(px(28.0))
+                            .rounded(px(GestuRadius::PILL))
+                            .text_size(px(11.5))
+                            .on_click(move |_, window, app| {
+                                lock_recover(&studio_state()).blank_roleplay_seed =
+                                    seed.to_string();
+                                ROLEPLAY_INPUT_ENTITY.with(|slot| {
+                                    if let Some(ent) = slot.borrow().as_ref() {
+                                        ent.update(app, |st, cx_in| {
+                                            st.set_value(seed, window, cx_in)
+                                        });
+                                    }
+                                });
+                                app.refresh_windows();
+                            })
                         })),
                 )
                 .child(
@@ -2384,68 +2242,52 @@ fn render_roleplay_mode(
                         .items_center()
                         .gap(px(GestuSpacing::SM))
                         .child(
-                            div()
-                                .id("studio-rp-start")
-                                .cursor_pointer()
-                                .px(px(14.0))
-                                .py(px(8.0))
-                                .rounded(px(GestuRadius::PILL))
-                                .bg(argb_to_hsla(palette.primary))
-                                .hover(|s| s.opacity(0.90))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.on_primary))
-                                .on_click(move |_, _, app| {
-                                    let current = ROLEPLAY_INPUT_ENTITY
-                                        .with(|slot| {
-                                            slot.borrow()
-                                                .as_ref()
-                                                .map(|ent| ent.read(app).value().to_string())
-                                        })
-                                        .unwrap_or_else(|| scenario_for_start.clone());
-                                    let trimmed = current.trim();
-                                    let prompt = if trimmed.is_empty() {
-                                        build_adaptive_whiteboard_prompt(None, None)
-                                    } else {
-                                        format!(
-                                            "Start an interactive roleplay in gestu-ui based on this scenario: {trimmed}. Present rich narrative prose, status HUD, and 3 interactive choices each turn."
-                                        )
-                                    };
-                                    launch_studio_prompt_in_chat(&ctrl_start, prompt, app);
-                                })
-                                .child(icon(
-                                    IconName::Play,
-                                    px(13.0),
-                                    argb_to_hsla(palette.on_primary),
-                                ))
-                                .child("Start Roleplay"),
+                            embossed_button(
+                                "studio-rp-start",
+                                "Start Roleplay",
+                                Some(IconName::Play),
+                                EmbossedVariant::Primary,
+                                palette,
+                                false,
+                            )
+                            .rounded(px(GestuRadius::PILL))
+                            .px(px(15.0))
+                            .on_click(move |_, _, app| {
+                                let current = ROLEPLAY_INPUT_ENTITY
+                                    .with(|slot| {
+                                        slot.borrow()
+                                            .as_ref()
+                                            .map(|ent| ent.read(app).value().to_string())
+                                    })
+                                    .unwrap_or_else(|| scenario_for_start.clone());
+                                let trimmed = current.trim();
+                                let prompt = if trimmed.is_empty() {
+                                    build_adaptive_whiteboard_prompt(None, None)
+                                } else {
+                                    format!(
+                                        "Start an interactive roleplay in gestu-ui based on this scenario: {trimmed}. Present rich narrative prose, status HUD, and 3 interactive choices each turn."
+                                    )
+                                };
+                                launch_studio_prompt_in_chat(&ctrl_start, prompt, app);
+                            }),
                         )
                         .child(
-                            div()
-                                .id("studio-rp-whiteboard")
-                                .cursor_pointer()
-                                .px(px(12.0))
-                                .py(px(8.0))
-                                .rounded(px(GestuRadius::PILL))
-                                .bg(argb_to_hsla(palette.surface_container))
-                                .border_1()
-                                .border_color(line)
-                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(argb_to_hsla(palette.on_background))
-                                .on_click(move |_, _, app| {
-                                    launch_studio_prompt_in_chat(
-                                        &ctrl_wb,
-                                        build_adaptive_whiteboard_prompt(None, None),
-                                        app,
-                                    );
-                                })
-                                .child("Suggest a World"),
+                            embossed_button(
+                                "studio-rp-whiteboard",
+                                "Suggest a World",
+                                None,
+                                EmbossedVariant::Neutral,
+                                palette,
+                                false,
+                            )
+                            .rounded(px(GestuRadius::PILL))
+                            .on_click(move |_, _, app| {
+                                launch_studio_prompt_in_chat(
+                                    &ctrl_wb,
+                                    build_adaptive_whiteboard_prompt(None, None),
+                                    app,
+                                );
+                            }),
                         ),
                 ),
         )
@@ -2561,64 +2403,40 @@ fn render_template_grid(
                             .items_center()
                             .gap(px(GestuSpacing::SM))
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("studio-demo-btn-{}", tpl.id)))
-                                    .flex_1()
-                                    .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(GestuRadius::CONTROL))
-                                    .bg(argb_to_hsla(palette.primary_container))
-                                    .hover(|s| s.opacity(0.90))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(argb_to_hsla(palette.on_primary_container))
-                                    .on_click(move |_, _, app| {
-                                        load_template_demo(t_demo);
-                                        app.refresh_windows();
-                                    })
-                                    .child(icon(
-                                        IconName::Zap,
-                                        px(12.0),
-                                        argb_to_hsla(palette.on_primary_container),
-                                    ))
-                                    .child("Instant Demo"),
+                                embossed_button(
+                                    SharedString::from(format!("studio-demo-btn-{}", tpl.id)),
+                                    "Instant Demo",
+                                    Some(IconName::Zap),
+                                    EmbossedVariant::Tonal,
+                                    palette,
+                                    false,
+                                )
+                                .flex_1()
+                                .h(px(30.0))
+                                .px(px(10.0))
+                                .text_size(px(11.5))
+                                .on_click(move |_, _, app| {
+                                    load_template_demo(t_demo);
+                                    app.refresh_windows();
+                                }),
                             )
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("studio-cust-btn-{}", tpl.id)))
-                                    .flex_1()
-                                    .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(GestuRadius::CONTROL))
-                                    .bg(argb_to_hsla(palette.surface_container))
-                                    .border_1()
-                                    .border_color(line)
-                                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(argb_to_hsla(palette.on_background))
-                                    .on_click(move |_, _, app| {
-                                        open_customizer_for(t_cust);
-                                        app.refresh_windows();
-                                    })
-                                    .child(icon(
-                                        IconName::SlidersHorizontal,
-                                        px(12.0),
-                                        argb_to_hsla(palette.on_surface_variant),
-                                    ))
-                                    .child("Customize"),
+                                embossed_button(
+                                    SharedString::from(format!("studio-cust-btn-{}", tpl.id)),
+                                    "Customize",
+                                    Some(IconName::SlidersHorizontal),
+                                    EmbossedVariant::Neutral,
+                                    palette,
+                                    false,
+                                )
+                                .flex_1()
+                                .h(px(30.0))
+                                .px(px(10.0))
+                                .text_size(px(11.5))
+                                .on_click(move |_, _, app| {
+                                    open_customizer_for(t_cust);
+                                    app.refresh_windows();
+                                }),
                             ),
                     ),
             );
@@ -2658,29 +2476,21 @@ fn render_customizer_panel(
         .unwrap_or_else(|| cust.prompt_text.clone());
 
     let prompt_editor_el = if let Some(ent) = prompt_entity.clone() {
-        div()
+        recessed_well(palette)
             .w_full()
-            .rounded(px(GestuRadius::CONTROL))
-            .bg(argb_to_hsla(palette.surface_container_lowest))
-            .border_1()
-            .border_color(line)
             .p(px(8.0))
             .child(Textarea::new(&ent).appearance(false).bordered(false))
             .into_any_element()
     } else {
         let seed_prompt = cust.prompt_text.clone();
         let tid = tpl.id.to_string();
-        div()
+        recessed_well(palette)
             .id(SharedString::from(format!(
                 "studio-cust-prompt-init-{}",
                 tpl.id
             )))
             .w_full()
             .cursor_text()
-            .rounded(px(GestuRadius::CONTROL))
-            .bg(argb_to_hsla(palette.surface_container_lowest))
-            .border_1()
-            .border_color(line)
             .p(px(10.0))
             .text_size(px(12.0))
             .line_height(px(18.0))
@@ -2712,6 +2522,7 @@ fn render_customizer_panel(
     let fallback_prompt_gen = live_prompt.clone();
     let fallback_prompt_wb = live_prompt.clone();
 
+    let _ = line;
     let mut groups_col = div().w_full().flex().flex_col().gap(px(GestuSpacing::SM));
     for tag in tpl.customization_tags {
         let selected_val = cust.selected_options.get(tag.group).map(String::as_str);
@@ -2720,63 +2531,41 @@ fn render_customizer_panel(
         for (opt_idx, opt) in tag.options.iter().copied().enumerate() {
             let is_sel = selected_val == Some(opt);
             chip_row = chip_row.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "studio-tag-{}-{group_name}-{opt_idx}",
-                        tpl.id
-                    )))
-                    .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(GestuRadius::CHIP))
-                    .bg(if is_sel {
-                        argb_to_hsla(palette.secondary_container)
-                    } else {
-                        argb_to_hsla(palette.surface_container)
-                    })
-                    .border_1()
-                    .border_color(if is_sel {
-                        argb_alpha(palette.secondary, 0.50)
-                    } else {
-                        line
-                    })
-                    .text_size(px(11.5))
-                    .font_weight(if is_sel {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if is_sel {
-                        argb_to_hsla(palette.on_secondary_container)
-                    } else {
-                        argb_to_hsla(palette.on_background)
-                    })
-                    .on_click(move |_, window, app| {
-                        let next_prompt = {
-                            let mut st = lock_recover(&studio_state());
-                            if let Some(c) = st.customizer.as_mut() {
-                                c.selected_options
-                                    .insert(group_name.to_string(), opt.to_string());
-                                c.prompt_text = compose_customized_prompt(
-                                    tpl,
-                                    &c.selected_options,
-                                    is_story.then_some(c.story_length),
-                                );
-                                Some(c.prompt_text.clone())
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(p) = next_prompt {
-                            CUSTOMIZER_PROMPT_ENTITY.with(|slot| {
-                                if let Some((_, ent)) = slot.borrow().as_ref() {
-                                    ent.update(app, |s, cx_in| s.set_value(p, window, cx_in));
-                                }
-                            });
+                embossed_chip(
+                    SharedString::from(format!("studio-tag-{}-{group_name}-{opt_idx}", tpl.id)),
+                    opt,
+                    None,
+                    is_sel,
+                    false,
+                    palette,
+                )
+                .h(px(28.0))
+                .text_size(px(11.5))
+                .on_click(move |_, window, app| {
+                    let next_prompt = {
+                        let mut st = lock_recover(&studio_state());
+                        if let Some(c) = st.customizer.as_mut() {
+                            c.selected_options
+                                .insert(group_name.to_string(), opt.to_string());
+                            c.prompt_text = compose_customized_prompt(
+                                tpl,
+                                &c.selected_options,
+                                is_story.then_some(c.story_length),
+                            );
+                            Some(c.prompt_text.clone())
+                        } else {
+                            None
                         }
-                        app.refresh_windows();
-                    })
-                    .child(opt),
+                    };
+                    if let Some(p) = next_prompt {
+                        CUSTOMIZER_PROMPT_ENTITY.with(|slot| {
+                            if let Some((_, ent)) = slot.borrow().as_ref() {
+                                ent.update(app, |s, cx_in| s.set_value(p, window, cx_in));
+                            }
+                        });
+                    }
+                    app.refresh_windows();
+                }),
             );
         }
         groups_col = groups_col.child(
@@ -2851,85 +2640,47 @@ fn render_customizer_panel(
                         .items_center()
                         .gap(px(6.0))
                         .child(
-                            div()
-                                .id("studio-cust-surprise")
-                                .cursor_pointer()
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(GestuRadius::SMALL))
-                                .bg(argb_alpha(palette.primary, 0.12))
-                                .hover(|s| s.opacity(0.88))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.primary))
-                                .on_click(move |_, window, app| {
-                                    let next_prompt = {
-                                        let mut st = lock_recover(&studio_state());
-                                        if let Some(c) = st.customizer.as_mut() {
-                                            c.surprise_counter = c.surprise_counter.wrapping_add(1);
-                                            let seed = (chrono::Utc::now().timestamp_millis()
-                                                as usize)
-                                                .wrapping_add(c.surprise_counter * 17);
-                                            for (idx, tag) in
-                                                tpl.customization_tags.iter().enumerate()
-                                            {
-                                                if !tag.options.is_empty() {
-                                                    let pick = (seed + idx * 7) % tag.options.len();
-                                                    c.selected_options.insert(
-                                                        tag.group.to_string(),
-                                                        tag.options[pick].to_string(),
-                                                    );
-                                                }
+                            embossed_button(
+                                "studio-cust-surprise",
+                                "Surprise Me",
+                                Some(IconName::RefreshCw),
+                                EmbossedVariant::Tonal,
+                                palette,
+                                false,
+                            )
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(GestuRadius::SMALL))
+                            .text_size(px(11.5))
+                            .on_click(move |_, window, app| {
+                                let next_prompt = {
+                                    let mut st = lock_recover(&studio_state());
+                                    if let Some(c) = st.customizer.as_mut() {
+                                        c.surprise_counter = c.surprise_counter.wrapping_add(1);
+                                        let seed = (chrono::Utc::now().timestamp_millis() as usize)
+                                            .wrapping_add(c.surprise_counter * 17);
+                                        for (idx, tag) in
+                                            tpl.customization_tags.iter().enumerate()
+                                        {
+                                            if !tag.options.is_empty() {
+                                                let pick = (seed + idx * 7) % tag.options.len();
+                                                c.selected_options.insert(
+                                                    tag.group.to_string(),
+                                                    tag.options[pick].to_string(),
+                                                );
                                             }
-                                            c.prompt_text = compose_customized_prompt(
-                                                tpl,
-                                                &c.selected_options,
-                                                is_story.then_some(c.story_length),
-                                            );
-                                            Some(c.prompt_text.clone())
-                                        } else {
-                                            None
                                         }
-                                    };
-                                    if let Some(p) = next_prompt {
-                                        CUSTOMIZER_PROMPT_ENTITY.with(|slot| {
-                                            if let Some((_, ent)) = slot.borrow().as_ref() {
-                                                ent.update(app, |s, cx_in| {
-                                                    s.set_value(p, window, cx_in)
-                                                });
-                                            }
-                                        });
+                                        c.prompt_text = compose_customized_prompt(
+                                            tpl,
+                                            &c.selected_options,
+                                            is_story.then_some(c.story_length),
+                                        );
+                                        Some(c.prompt_text.clone())
+                                    } else {
+                                        None
                                     }
-                                    app.refresh_windows();
-                                })
-                                .child(icon(
-                                    IconName::RefreshCw,
-                                    px(12.0),
-                                    argb_to_hsla(palette.primary),
-                                ))
-                                .child("Surprise Me"),
-                        )
-                        .child(
-                            div()
-                                .id("studio-cust-reset")
-                                .cursor_pointer()
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(GestuRadius::SMALL))
-                                .bg(argb_to_hsla(palette.surface_container))
-                                .border_1()
-                                .border_color(line)
-                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                .text_size(px(11.5))
-                                .text_color(argb_to_hsla(palette.on_surface_variant))
-                                .on_click(move |_, window, app| {
-                                    let fresh = CustomizerState::for_template(tpl);
-                                    let p = fresh.prompt_text.clone();
-                                    lock_recover(&studio_state()).customizer = Some(fresh);
+                                };
+                                if let Some(p) = next_prompt {
                                     CUSTOMIZER_PROMPT_ENTITY.with(|slot| {
                                         if let Some((_, ent)) = slot.borrow().as_ref() {
                                             ent.update(app, |s, cx_in| {
@@ -2937,31 +2688,51 @@ fn render_customizer_panel(
                                             });
                                         }
                                     });
-                                    app.refresh_windows();
-                                })
-                                .child("Reset"),
+                                }
+                                app.refresh_windows();
+                            }),
                         )
                         .child(
-                            div()
-                                .id("studio-cust-close")
-                                .cursor_pointer()
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .rounded(px(GestuRadius::SMALL))
-                                .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(|_, _, app| {
-                                    lock_recover(&studio_state()).customizer = None;
-                                    CUSTOMIZER_PROMPT_ENTITY.with(|slot| *slot.borrow_mut() = None);
-                                    app.refresh_windows();
-                                })
-                                .child(icon(
-                                    IconName::X,
-                                    px(14.0),
-                                    argb_to_hsla(palette.on_surface_variant),
-                                )),
+                            embossed_button(
+                                "studio-cust-reset",
+                                "Reset",
+                                None,
+                                EmbossedVariant::Neutral,
+                                palette,
+                                false,
+                            )
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(GestuRadius::SMALL))
+                            .text_size(px(11.5))
+                            .on_click(move |_, window, app| {
+                                let fresh = CustomizerState::for_template(tpl);
+                                let p = fresh.prompt_text.clone();
+                                lock_recover(&studio_state()).customizer = Some(fresh);
+                                CUSTOMIZER_PROMPT_ENTITY.with(|slot| {
+                                    if let Some((_, ent)) = slot.borrow().as_ref() {
+                                        ent.update(app, |s, cx_in| s.set_value(p, window, cx_in));
+                                    }
+                                });
+                                app.refresh_windows();
+                            }),
+                        )
+                        .child(
+                            embossed_icon_button(
+                                "studio-cust-close",
+                                IconName::X,
+                                28.0,
+                                14.0,
+                                EmbossedVariant::Ghost,
+                                false,
+                                palette,
+                            )
+                            .rounded(px(GestuRadius::SMALL))
+                            .on_click(|_, _, app| {
+                                lock_recover(&studio_state()).customizer = None;
+                                CUSTOMIZER_PROMPT_ENTITY.with(|slot| *slot.borrow_mut() = None);
+                                app.refresh_windows();
+                            }),
                         ),
                 ),
         )
@@ -2984,64 +2755,42 @@ fn render_customizer_panel(
                     .child(div().flex().flex_row().gap(px(6.0)).children(
                         StoryLength::ALL.iter().copied().map(|len| {
                             let is_sel = cust.story_length == len;
-                            div()
-                                .id(SharedString::from(format!(
-                                    "studio-story-len-{}",
-                                    len.key()
-                                )))
-                                .cursor_pointer()
-                                .px(px(11.0))
-                                .py(px(5.0))
-                                .rounded(px(GestuRadius::CHIP))
-                                .bg(if is_sel {
-                                    argb_to_hsla(palette.secondary_container)
-                                } else {
-                                    argb_to_hsla(palette.surface_container)
-                                })
-                                .border_1()
-                                .border_color(if is_sel {
-                                    argb_alpha(palette.secondary, 0.50)
-                                } else {
-                                    line
-                                })
-                                .text_size(px(11.5))
-                                .font_weight(if is_sel {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_sel {
-                                    argb_to_hsla(palette.on_secondary_container)
-                                } else {
-                                    argb_to_hsla(palette.on_background)
-                                })
-                                .on_click(move |_, window, app| {
-                                    let next_prompt = {
-                                        let mut st = lock_recover(&studio_state());
-                                        if let Some(c) = st.customizer.as_mut() {
-                                            c.story_length = len;
-                                            c.prompt_text = compose_customized_prompt(
-                                                tpl,
-                                                &c.selected_options,
-                                                Some(len),
-                                            );
-                                            Some(c.prompt_text.clone())
-                                        } else {
-                                            None
-                                        }
-                                    };
-                                    if let Some(p) = next_prompt {
-                                        CUSTOMIZER_PROMPT_ENTITY.with(|slot| {
-                                            if let Some((_, ent)) = slot.borrow().as_ref() {
-                                                ent.update(app, |s, cx_in| {
-                                                    s.set_value(p, window, cx_in)
-                                                });
-                                            }
-                                        });
+                            embossed_chip(
+                                SharedString::from(format!("studio-story-len-{}", len.key())),
+                                len.label(),
+                                None,
+                                is_sel,
+                                false,
+                                palette,
+                            )
+                            .h(px(28.0))
+                            .text_size(px(11.5))
+                            .on_click(move |_, window, app| {
+                                let next_prompt = {
+                                    let mut st = lock_recover(&studio_state());
+                                    if let Some(c) = st.customizer.as_mut() {
+                                        c.story_length = len;
+                                        c.prompt_text = compose_customized_prompt(
+                                            tpl,
+                                            &c.selected_options,
+                                            Some(len),
+                                        );
+                                        Some(c.prompt_text.clone())
+                                    } else {
+                                        None
                                     }
-                                    app.refresh_windows();
-                                })
-                                .child(len.label())
+                                };
+                                if let Some(p) = next_prompt {
+                                    CUSTOMIZER_PROMPT_ENTITY.with(|slot| {
+                                        if let Some((_, ent)) = slot.borrow().as_ref() {
+                                            ent.update(app, |s, cx_in| {
+                                                s.set_value(p, window, cx_in)
+                                            });
+                                        }
+                                    });
+                                }
+                                app.refresh_windows();
+                            })
                         }),
                     )),
             )
@@ -3070,94 +2819,65 @@ fn render_customizer_panel(
                 .items_center()
                 .gap(px(GestuSpacing::SM))
                 .child(
-                    div()
-                        .id("studio-cust-instant-demo")
-                        .cursor_pointer()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(palette.primary_container))
-                        .hover(|s| s.opacity(0.90))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_primary_container))
-                        .on_click(move |_, _, app| {
-                            load_template_demo(tpl);
-                            app.refresh_windows();
-                        })
-                        .child(icon(
-                            IconName::Zap,
-                            px(13.0),
-                            argb_to_hsla(palette.on_primary_container),
-                        ))
-                        .child("Instant Demo"),
+                    embossed_button(
+                        "studio-cust-instant-demo",
+                        "Instant Demo",
+                        Some(IconName::Zap),
+                        EmbossedVariant::Tonal,
+                        palette,
+                        false,
+                    )
+                    .rounded(px(GestuRadius::PILL))
+                    .on_click(move |_, _, app| {
+                        load_template_demo(tpl);
+                        app.refresh_windows();
+                    }),
                 )
                 .child(
-                    div()
-                        .id("studio-cust-whiteboard")
-                        .cursor_pointer()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .border_1()
-                        .border_color(line)
-                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(argb_to_hsla(palette.on_background))
-                        .on_click(move |_, _, app| {
-                            let current = CUSTOMIZER_PROMPT_ENTITY
-                                .with(|slot| {
-                                    slot.borrow()
-                                        .as_ref()
-                                        .map(|(_, ent)| ent.read(app).value().to_string())
-                                })
-                                .unwrap_or_else(|| fallback_prompt_wb.clone());
-                            lock_recover(&studio_state()).customizer = None;
-                            let wb =
-                                build_adaptive_whiteboard_prompt(Some(tpl.title), Some(&current));
-                            launch_studio_prompt_in_chat(&ctrl_wb, wb, app);
-                        })
-                        .child("Adapt in Whiteboard"),
+                    embossed_button(
+                        "studio-cust-whiteboard",
+                        "Adapt in Whiteboard",
+                        None,
+                        EmbossedVariant::Neutral,
+                        palette,
+                        false,
+                    )
+                    .rounded(px(GestuRadius::PILL))
+                    .on_click(move |_, _, app| {
+                        let current = CUSTOMIZER_PROMPT_ENTITY
+                            .with(|slot| {
+                                slot.borrow()
+                                    .as_ref()
+                                    .map(|(_, ent)| ent.read(app).value().to_string())
+                            })
+                            .unwrap_or_else(|| fallback_prompt_wb.clone());
+                        lock_recover(&studio_state()).customizer = None;
+                        let wb = build_adaptive_whiteboard_prompt(Some(tpl.title), Some(&current));
+                        launch_studio_prompt_in_chat(&ctrl_wb, wb, app);
+                    }),
                 )
                 .child(
-                    div()
-                        .id("studio-cust-generate-ai")
-                        .cursor_pointer()
-                        .px(px(14.0))
-                        .py(px(8.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(palette.primary))
-                        .hover(|s| s.opacity(0.90))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_primary))
-                        .on_click(move |_, _, app| {
-                            let current = CUSTOMIZER_PROMPT_ENTITY
-                                .with(|slot| {
-                                    slot.borrow()
-                                        .as_ref()
-                                        .map(|(_, ent)| ent.read(app).value().to_string())
-                                })
-                                .unwrap_or_else(|| fallback_prompt_gen.clone());
-                            lock_recover(&studio_state()).customizer = None;
-                            launch_studio_prompt_in_chat(&ctrl_gen, current, app);
-                        })
-                        .child(icon(
-                            IconName::Sparkles,
-                            px(13.0),
-                            argb_to_hsla(palette.on_primary),
-                        ))
-                        .child("Generate with AI"),
+                    embossed_button(
+                        "studio-cust-generate-ai",
+                        "Generate with AI",
+                        Some(IconName::Sparkles),
+                        EmbossedVariant::Primary,
+                        palette,
+                        false,
+                    )
+                    .rounded(px(GestuRadius::PILL))
+                    .px(px(15.0))
+                    .on_click(move |_, _, app| {
+                        let current = CUSTOMIZER_PROMPT_ENTITY
+                            .with(|slot| {
+                                slot.borrow()
+                                    .as_ref()
+                                    .map(|(_, ent)| ent.read(app).value().to_string())
+                            })
+                            .unwrap_or_else(|| fallback_prompt_gen.clone());
+                        lock_recover(&studio_state()).customizer = None;
+                        launch_studio_prompt_in_chat(&ctrl_gen, current, app);
+                    }),
                 ),
         )
 }
@@ -3318,163 +3038,128 @@ fn render_saved_library_mode(
                             .items_center()
                             .gap(px(6.0))
                             .child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "studio-saved-run-{}",
-                                        saved.id
-                                    )))
-                                    .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(GestuRadius::SMALL))
-                                    .bg(argb_to_hsla(palette.primary))
-                                    .hover(|s| s.opacity(0.90))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(argb_to_hsla(palette.on_primary))
-                                    .on_click(move |_, _, app| {
-                                        let mut st = lock_recover(&studio_state());
-                                        st.preview = Some(ActivePreview {
-                                            key: format!("studio-saved-{}", run_app.id),
-                                            title: run_app.title.clone(),
-                                            category: run_app.category.clone(),
-                                            description: run_app.description.clone(),
-                                            node_json: run_app.node_json.clone(),
-                                            widget_html: run_app.widget_html.clone(),
-                                            source_kind: if run_app.widget_html.is_some() {
-                                                "SAVED LIVE WIDGET"
-                                            } else {
-                                                "SAVED APP"
-                                            },
-                                        });
-                                        st.show_source = false;
-                                        st.last_callback = None;
-                                        st.saved_preview_flash = None;
-                                        app.refresh_windows();
-                                    })
-                                    .child(icon(
-                                        IconName::Play,
-                                        px(11.5),
-                                        argb_to_hsla(palette.on_primary),
-                                    ))
-                                    .child("Run in Preview"),
+                                embossed_button(
+                                    SharedString::from(format!("studio-saved-run-{}", saved.id)),
+                                    "Run in Preview",
+                                    Some(IconName::Play),
+                                    EmbossedVariant::Primary,
+                                    palette,
+                                    false,
+                                )
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(GestuRadius::SMALL))
+                                .text_size(px(11.5))
+                                .on_click(move |_, _, app| {
+                                    let mut st = lock_recover(&studio_state());
+                                    st.preview = Some(ActivePreview {
+                                        key: format!("studio-saved-{}", run_app.id),
+                                        title: run_app.title.clone(),
+                                        category: run_app.category.clone(),
+                                        description: run_app.description.clone(),
+                                        node_json: run_app.node_json.clone(),
+                                        widget_html: run_app.widget_html.clone(),
+                                        source_kind: if run_app.widget_html.is_some() {
+                                            "SAVED LIVE WIDGET"
+                                        } else {
+                                            "SAVED APP"
+                                        },
+                                    });
+                                    st.show_source = false;
+                                    st.last_callback = None;
+                                    st.saved_preview_flash = None;
+                                    app.refresh_windows();
+                                }),
                             )
                             .when_some(open_html.filter(|h| !h.trim().is_empty()), |el, html| {
                                 el.child(
-                                    div()
-                                        .id(SharedString::from(format!(
+                                    embossed_button(
+                                        SharedString::from(format!(
                                             "studio-saved-open-{}",
                                             saved.id
-                                        )))
-                                        .cursor_pointer()
-                                        .px(px(9.0))
-                                        .py(px(5.0))
-                                        .rounded(px(GestuRadius::SMALL))
-                                        .bg(argb_to_hsla(palette.secondary_container))
-                                        .hover(|s| s.opacity(0.90))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(argb_to_hsla(palette.on_secondary_container))
-                                        .on_click(move |_, _, _| {
-                                            crate::live_widget::open_widget_window(
-                                                &ctrl_open, &html, &pal_open,
-                                            );
-                                        })
-                                        .child(icon(
-                                            IconName::ExternalLink,
-                                            px(11.5),
-                                            argb_to_hsla(palette.on_secondary_container),
-                                        ))
-                                        .child("Open Live Window"),
+                                        )),
+                                        "Open Live Window",
+                                        Some(IconName::ExternalLink),
+                                        EmbossedVariant::Tonal,
+                                        palette,
+                                        false,
+                                    )
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(GestuRadius::SMALL))
+                                    .text_size(px(11.5))
+                                    .on_click(move |_, _, _| {
+                                        crate::live_widget::open_widget_window(
+                                            &ctrl_open, &html, &pal_open,
+                                        );
+                                    }),
                                 )
                             })
                             .child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "studio-saved-copy-{}",
-                                        saved.id
-                                    )))
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(GestuRadius::SMALL))
-                                    .bg(argb_to_hsla(palette.surface_container))
-                                    .border_1()
-                                    .border_color(line)
-                                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .text_size(px(11.5))
-                                    .text_color(argb_to_hsla(palette.on_surface_variant))
-                                    .on_click(move |_, _, app| {
-                                        app.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_src.clone(),
+                                embossed_button(
+                                    SharedString::from(format!("studio-saved-copy-{}", saved.id)),
+                                    "Copy Source",
+                                    Some(IconName::Copy),
+                                    EmbossedVariant::Neutral,
+                                    palette,
+                                    false,
+                                )
+                                .h(px(28.0))
+                                .px(px(9.0))
+                                .rounded(px(GestuRadius::SMALL))
+                                .text_size(px(11.5))
+                                .on_click(move |_, _, app| {
+                                    app.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_src.clone(),
+                                    ));
+                                    let _ =
+                                        ctrl_copy.ui_tx.send(UiNotification::StatusMessage(
+                                            format!("Copied source for \"{title_copy}\""),
                                         ));
-                                        let _ =
-                                            ctrl_copy.ui_tx.send(UiNotification::StatusMessage(
-                                                format!("Copied source for \"{title_copy}\""),
-                                            ));
-                                    })
-                                    .child(icon(
-                                        IconName::Copy,
-                                        px(11.5),
-                                        argb_to_hsla(palette.on_surface_variant),
-                                    ))
-                                    .child("Copy Source"),
+                                }),
                             )
                             .child(if is_confirming {
-                                div()
-                                    .id(SharedString::from(format!(
+                                embossed_button(
+                                    SharedString::from(format!(
                                         "studio-saved-del-yes-{}",
                                         saved.id
-                                    )))
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(GestuRadius::SMALL))
-                                    .bg(argb_to_hsla(palette.error))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(argb_to_hsla(palette.on_error))
-                                    .on_click(move |_, _, app| {
-                                        let store = SavedAppsStore::new(ctrl_del.settings.clone());
-                                        store.remove(&del_id);
-                                        lock_recover(&studio_state()).confirm_delete_saved_id =
-                                            None;
-                                        app.refresh_windows();
-                                    })
-                                    .child("Confirm Delete?")
-                                    .into_any_element()
+                                    )),
+                                    "Confirm Delete?",
+                                    None,
+                                    EmbossedVariant::Danger,
+                                    palette,
+                                    false,
+                                )
+                                .h(px(28.0))
+                                .px(px(9.0))
+                                .rounded(px(GestuRadius::SMALL))
+                                .text_size(px(11.5))
+                                .on_click(move |_, _, app| {
+                                    let store = SavedAppsStore::new(ctrl_del.settings.clone());
+                                    store.remove(&del_id);
+                                    lock_recover(&studio_state()).confirm_delete_saved_id = None;
+                                    app.refresh_windows();
+                                })
+                                .into_any_element()
                             } else {
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "studio-saved-del-{}",
-                                        saved.id
-                                    )))
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(GestuRadius::SMALL))
-                                    .hover(|s| s.bg(argb_alpha(palette.error, 0.14)))
-                                    .text_size(px(11.5))
-                                    .text_color(argb_to_hsla(palette.on_surface_variant))
-                                    .on_click(move |_, _, app| {
-                                        lock_recover(&studio_state()).confirm_delete_saved_id =
-                                            Some(ask_id.clone());
-                                        app.refresh_windows();
-                                    })
-                                    .child("Delete")
-                                    .into_any_element()
+                                embossed_button(
+                                    SharedString::from(format!("studio-saved-del-{}", saved.id)),
+                                    "Delete",
+                                    None,
+                                    EmbossedVariant::Ghost,
+                                    palette,
+                                    false,
+                                )
+                                .h(px(28.0))
+                                .px(px(9.0))
+                                .rounded(px(GestuRadius::SMALL))
+                                .text_size(px(11.5))
+                                .on_click(move |_, _, app| {
+                                    lock_recover(&studio_state()).confirm_delete_saved_id =
+                                        Some(ask_id.clone());
+                                    app.refresh_windows();
+                                })
+                                .into_any_element()
                             }),
                     ),
             );
@@ -3591,142 +3276,109 @@ fn render_preview_pane(
                             .items_center()
                             .gap(px(6.0))
                             .child(
-                                div()
-                                    .id("studio-preview-save")
-                                    .cursor_pointer()
-                                    .px(px(9.0))
-                                    .py(px(5.0))
-                                    .rounded(px(GestuRadius::SMALL))
-                                    .bg(argb_to_hsla(palette.primary_container))
-                                    .hover(|s| s.opacity(0.90))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(argb_to_hsla(palette.on_primary_container))
-                                    .on_click(move |_, _, app| {
-                                        let store = SavedAppsStore::new(ctrl_save.settings.clone());
-                                        let saved = store.save_or_update(SavedInteractiveApp {
-                                            id: String::new(),
-                                            title: save_p.title.clone(),
-                                            category: save_p.category.clone(),
-                                            description: save_p.description.clone(),
-                                            node_json: save_p.node_json.clone(),
-                                            widget_html: save_p.widget_html.clone(),
-                                            created_at_ms: 0,
-                                            updated_at_ms: 0,
-                                        });
-                                        lock_recover(&studio_state()).saved_preview_flash =
-                                            Some(format!("Saved \"{}\" to Library", saved.title));
-                                        let _ = ctrl_save.ui_tx.send(
-                                            UiNotification::StatusMessage(format!(
-                                                "Saved \"{}\" to Interactive Studio",
-                                                saved.title
-                                            )),
-                                        );
-                                        app.refresh_windows();
-                                    })
-                                    .child(icon(
-                                        IconName::Save,
-                                        px(11.5),
-                                        argb_to_hsla(palette.on_primary_container),
-                                    ))
-                                    .child("Save to Studio"),
+                                embossed_button(
+                                    "studio-preview-save",
+                                    "Save to Studio",
+                                    Some(IconName::Save),
+                                    EmbossedVariant::Tonal,
+                                    palette,
+                                    false,
+                                )
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(GestuRadius::SMALL))
+                                .text_size(px(11.0))
+                                .on_click(move |_, _, app| {
+                                    let store = SavedAppsStore::new(ctrl_save.settings.clone());
+                                    let saved = store.save_or_update(SavedInteractiveApp {
+                                        id: String::new(),
+                                        title: save_p.title.clone(),
+                                        category: save_p.category.clone(),
+                                        description: save_p.description.clone(),
+                                        node_json: save_p.node_json.clone(),
+                                        widget_html: save_p.widget_html.clone(),
+                                        created_at_ms: 0,
+                                        updated_at_ms: 0,
+                                    });
+                                    lock_recover(&studio_state()).saved_preview_flash =
+                                        Some(format!("Saved \"{}\" to Library", saved.title));
+                                    let _ = ctrl_save.ui_tx.send(UiNotification::StatusMessage(
+                                        format!("Saved \"{}\" to Interactive Studio", saved.title),
+                                    ));
+                                    app.refresh_windows();
+                                }),
                             )
                             .child(
-                                div()
-                                    .id("studio-preview-toggle-src")
-                                    .cursor_pointer()
-                                    .px(px(9.0))
-                                    .py(px(5.0))
-                                    .rounded(px(GestuRadius::SMALL))
-                                    .bg(if show_source {
-                                        argb_to_hsla(palette.secondary_container)
-                                    } else {
-                                        argb_to_hsla(palette.surface_container)
-                                    })
-                                    .border_1()
-                                    .border_color(line)
-                                    .hover(|s| s.opacity(0.90))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .text_size(px(11.0))
-                                    .text_color(if show_source {
-                                        argb_to_hsla(palette.on_secondary_container)
-                                    } else {
-                                        argb_to_hsla(palette.on_surface_variant)
-                                    })
-                                    .on_click(|_, _, app| {
-                                        let mut st = lock_recover(&studio_state());
-                                        st.show_source = !st.show_source;
-                                        app.refresh_windows();
-                                    })
-                                    .child(icon(
-                                        IconName::Code,
-                                        px(11.5),
-                                        argb_to_hsla(palette.on_surface_variant),
-                                    ))
-                                    .child(if show_source {
+                                embossed_button(
+                                    "studio-preview-toggle-src",
+                                    if show_source {
                                         if is_html { "Hide HTML" } else { "Hide JSON" }
                                     } else if is_html {
                                         "View HTML"
                                     } else {
                                         "View JSON"
-                                    }),
+                                    },
+                                    Some(IconName::Code),
+                                    if show_source {
+                                        EmbossedVariant::Tonal
+                                    } else {
+                                        EmbossedVariant::Neutral
+                                    },
+                                    palette,
+                                    false,
+                                )
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(GestuRadius::SMALL))
+                                .text_size(px(11.0))
+                                .on_click(|_, _, app| {
+                                    let mut st = lock_recover(&studio_state());
+                                    st.show_source = !st.show_source;
+                                    app.refresh_windows();
+                                }),
                             )
                             .when_some(html_open.filter(|h| !h.trim().is_empty()), |tb, html| {
                                 tb.child(
-                                    div()
-                                        .id("studio-preview-open-live")
-                                        .cursor_pointer()
-                                        .px(px(9.0))
-                                        .py(px(5.0))
-                                        .rounded(px(GestuRadius::SMALL))
-                                        .bg(argb_to_hsla(palette.primary))
-                                        .hover(|s| s.opacity(0.90))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(argb_to_hsla(palette.on_primary))
-                                        .on_click(move |_, _, _| {
-                                            crate::live_widget::open_widget_window(
-                                                &ctrl_open, &html, &pal_open,
-                                            );
-                                        })
-                                        .child(icon(
-                                            IconName::ExternalLink,
-                                            px(11.5),
-                                            argb_to_hsla(palette.on_primary),
-                                        ))
-                                        .child("Open Live Window"),
+                                    embossed_button(
+                                        "studio-preview-open-live",
+                                        "Open Live Window",
+                                        Some(IconName::ExternalLink),
+                                        EmbossedVariant::Primary,
+                                        palette,
+                                        false,
+                                    )
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(GestuRadius::SMALL))
+                                    .text_size(px(11.0))
+                                    .on_click(move |_, _, _| {
+                                        crate::live_widget::open_widget_window(
+                                            &ctrl_open, &html, &pal_open,
+                                        );
+                                    }),
                                 )
                             })
                             .child(
-                                div()
-                                    .id("studio-preview-clear")
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(GestuRadius::SMALL))
-                                    .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
-                                    .text_size(px(11.0))
-                                    .text_color(argb_to_hsla(palette.on_surface_variant))
-                                    .on_click(|_, _, app| {
-                                        let mut st = lock_recover(&studio_state());
-                                        st.preview = None;
-                                        st.show_source = false;
-                                        st.last_callback = None;
-                                        st.saved_preview_flash = None;
-                                        app.refresh_windows();
-                                    })
-                                    .child("Clear"),
+                                embossed_button(
+                                    "studio-preview-clear",
+                                    "Clear",
+                                    None,
+                                    EmbossedVariant::Ghost,
+                                    palette,
+                                    false,
+                                )
+                                .h(px(28.0))
+                                .px(px(8.0))
+                                .rounded(px(GestuRadius::SMALL))
+                                .text_size(px(11.0))
+                                .on_click(|_, _, app| {
+                                    let mut st = lock_recover(&studio_state());
+                                    st.preview = None;
+                                    st.show_source = false;
+                                    st.last_callback = None;
+                                    st.saved_preview_flash = None;
+                                    app.refresh_windows();
+                                }),
                             ),
                     )
                 }),
@@ -3743,14 +3395,10 @@ fn render_preview_pane(
                 .gap(px(GestuSpacing::MD))
                 .when_some(saved_flash.map(str::to_string), |el, msg| {
                     el.child(
-                        div()
+                        callout_shell(CalloutTone::Success, palette)
                             .w_full()
                             .px(px(10.0))
                             .py(px(7.0))
-                            .rounded(px(GestuRadius::SMALL))
-                            .bg(argb_to_hsla(sem.status_ok_container))
-                            .border_1()
-                            .border_color(argb_alpha(sem.status_ok, 0.45))
                             .text_size(px(11.5))
                             .text_color(argb_to_hsla(sem.on_status_ok_container))
                             .child(msg),
@@ -3760,14 +3408,10 @@ fn render_preview_pane(
                     let ctrl_send_cb = ctrl.clone();
                     let cb_prompt = cb_text.clone();
                     el.child(
-                        div()
+                        callout_shell(CalloutTone::Info, palette)
                             .w_full()
                             .px(px(10.0))
                             .py(px(8.0))
-                            .rounded(px(GestuRadius::SMALL))
-                            .bg(argb_to_hsla(sem.status_info_container))
-                            .border_1()
-                            .border_color(argb_alpha(sem.status_info, 0.45))
                             .flex()
                             .flex_col()
                             .gap(px(6.0))
@@ -3779,21 +3423,26 @@ fn render_preview_pane(
                                     .child(format!("Preview event: {cb_text}")),
                             )
                             .child(
-                                div()
-                                    .id("studio-preview-send-cb-chat")
-                                    .cursor_pointer()
-                                    .self_start()
-                                    .px(px(9.0))
-                                    .py(px(4.0))
-                                    .rounded(px(GestuRadius::PILL))
-                                    .bg(argb_to_hsla(palette.primary))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(argb_to_hsla(palette.on_primary))
-                                    .on_click(move |_, _, app| {
-                                        launch_studio_prompt_in_chat(&ctrl_send_cb, cb_prompt.clone(), app);
-                                    })
-                                    .child("Continue in Chat →"),
+                                embossed_button(
+                                    "studio-preview-send-cb-chat",
+                                    "Continue in Chat →",
+                                    None,
+                                    EmbossedVariant::Primary,
+                                    palette,
+                                    false,
+                                )
+                                .self_start()
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .text_size(px(11.0))
+                                .on_click(move |_, _, app| {
+                                    launch_studio_prompt_in_chat(
+                                        &ctrl_send_cb,
+                                        cb_prompt.clone(),
+                                        app,
+                                    );
+                                }),
                             ),
                     )
                 })
@@ -3872,33 +3521,22 @@ fn render_preview_pane(
                                     ))
                                     .child(
                                         div().pt(px(4.0)).child(
-                                            div()
-                                                .id("studio-preview-widget-launch")
-                                                .cursor_pointer()
-                                                .self_start()
-                                                .px(px(14.0))
-                                                .py(px(8.0))
-                                                .rounded(px(GestuRadius::PILL))
-                                                .bg(argb_to_hsla(palette.primary))
-                                                .hover(|s| s.opacity(0.90))
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(argb_to_hsla(palette.on_primary))
-                                                .on_click(move |_, _, _| {
-                                                    crate::live_widget::open_widget_window(
-                                                        &ctrl_open, &html_open, &pal_open,
-                                                    );
-                                                })
-                                                .child(icon(
-                                                    IconName::ExternalLink,
-                                                    px(13.0),
-                                                    argb_to_hsla(palette.on_primary),
-                                                ))
-                                                .child("Open Live Window"),
+                                            embossed_button(
+                                                "studio-preview-widget-launch",
+                                                "Open Live Window",
+                                                Some(IconName::ExternalLink),
+                                                EmbossedVariant::Primary,
+                                                palette,
+                                                false,
+                                            )
+                                            .self_start()
+                                            .rounded(px(GestuRadius::PILL))
+                                            .px(px(15.0))
+                                            .on_click(move |_, _, _| {
+                                                crate::live_widget::open_widget_window(
+                                                    &ctrl_open, &html_open, &pal_open,
+                                                );
+                                            }),
                                         ),
                                     ),
                             );
@@ -3948,12 +3586,9 @@ fn render_preview_pane(
                                 .to_string();
                             let copy_src = raw_src.clone();
                             container = container.child(
-                                div()
+                                recessed_well(palette)
                                     .w_full()
                                     .rounded(px(GestuRadius::CHIP))
-                                    .border_1()
-                                    .border_color(line)
-                                    .bg(argb_to_hsla(palette.surface_container_lowest))
                                     .overflow_hidden()
                                     .flex()
                                     .flex_col()
@@ -3981,25 +3616,23 @@ fn render_preview_pane(
                                                     }),
                                             )
                                             .child(
-                                                div()
-                                                    .id("studio-preview-copy-src")
-                                                    .cursor_pointer()
-                                                    .px(px(7.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(GestuRadius::SNUG))
-                                                    .hover(|s| {
-                                                        s.bg(argb_alpha(palette.on_background, 0.08))
-                                                    })
-                                                    .text_size(px(10.5))
-                                                    .text_color(argb_to_hsla(palette.primary))
-                                                    .on_click(move |_, _, app| {
-                                                        app.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                copy_src.clone(),
-                                                            ),
-                                                        );
-                                                    })
-                                                    .child("Copy"),
+                                                embossed_button(
+                                                    "studio-preview-copy-src",
+                                                    "Copy",
+                                                    Some(IconName::Copy),
+                                                    EmbossedVariant::Ghost,
+                                                    palette,
+                                                    false,
+                                                )
+                                                .h(px(24.0))
+                                                .px(px(8.0))
+                                                .rounded(px(GestuRadius::SNUG))
+                                                .text_size(px(10.5))
+                                                .on_click(move |_, _, app| {
+                                                    app.write_to_clipboard(
+                                                        ClipboardItem::new_string(copy_src.clone()),
+                                                    );
+                                                }),
                                             ),
                                     )
                                     .child(

@@ -16,7 +16,10 @@ use crate::icons::{IconName, icon};
 use crate::state::{AppController, AppRoute};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::ui::tokens::{
-    GestuFolderColor, GestuRadius, GestuSemantics, GestuSpacing, GestuTypeScale,
+    CalloutTone, EmbossedVariant, GestuFolderColor, GestuRadius, GestuSemantics, GestuSpacing,
+    GestuTypeScale, apply_embossed_rest, bar_hairline, callout_shell, embossed_button,
+    embossed_foreground, embossed_icon_button, keycap_badge, recessed_well, style_embossed_hover,
+    style_embossed_surface,
 };
 
 pub type StartRenameFn = Arc<dyn Fn(String, String, &mut Window, &mut gpui_kit::App) + 'static>;
@@ -102,108 +105,74 @@ pub fn render_collapsed_sidebar(
         .gap(px(GestuSpacing::COMPACT))
         // Expand Sidebar
         .child(
-            div()
-                .id("sidebar-expand-btn")
-                .cursor_pointer()
-                .w(px(36.0))
-                .h(px(36.0))
-                .rounded(px(GestuRadius::CONTROL))
-                .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(move |_, _, cx| {
-                    ctrl_expand.sidebar_collapsed.store(false, Ordering::SeqCst);
-                    cx.refresh_windows();
-                })
-                .child(icon(
-                    IconName::PanelLeftOpen,
-                    px(16.0),
-                    argb_to_hsla(palette.on_surface_variant),
-                )),
+            embossed_icon_button(
+                "sidebar-expand-btn",
+                IconName::PanelLeftOpen,
+                36.0,
+                16.0,
+                EmbossedVariant::Neutral,
+                false,
+                palette,
+            )
+            .on_click(move |_, _, cx| {
+                ctrl_expand.sidebar_collapsed.store(false, Ordering::SeqCst);
+                cx.refresh_windows();
+            }),
         )
         // New Chat
         .child(
-            div()
-                .id("sidebar-collapsed-new")
-                .cursor_pointer()
-                .w(px(36.0))
-                .h(px(36.0))
-                .rounded(px(GestuRadius::CONTROL))
-                .bg(argb_alpha(palette.primary, 0.14))
-                .border_1()
-                .border_color(argb_alpha(palette.primary, 0.28))
-                .hover(|s| s.bg(argb_alpha(palette.primary, 0.22)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(move |_, _, cx| {
-                    ctrl_new.new_conversation();
-                    cx.refresh_windows();
-                })
-                .child(icon(
-                    IconName::MessageSquarePlus,
-                    px(16.0),
-                    argb_to_hsla(palette.primary),
-                )),
+            embossed_icon_button(
+                "sidebar-collapsed-new",
+                IconName::MessageSquarePlus,
+                36.0,
+                16.0,
+                EmbossedVariant::Primary,
+                false,
+                palette,
+            )
+            .on_click(move |_, _, cx| {
+                ctrl_new.new_conversation();
+                cx.refresh_windows();
+            }),
         )
-        .child(div().w(px(24.0)).h(px(1.0)).my(px(4.0)).bg(line));
+        .child(div().w(px(28.0)).my(px(4.0)).child(bar_hairline(palette)));
 
     for (route, label, ic) in WORKSPACE_ROUTES {
         let is_active = active_route == *route;
         let c_nav = ctrl.clone();
         let target = *route;
-        let fg = if is_active {
-            argb_to_hsla(palette.on_secondary_container)
-        } else {
-            argb_to_hsla(palette.on_surface_variant)
-        };
-        let mut btn = div()
-            .id(SharedString::from(format!("rail-nav-{label}")))
-            .cursor_pointer()
-            .w(px(36.0))
-            .h(px(36.0))
-            .rounded(px(GestuRadius::CONTROL))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(move |_, _, cx| {
-                *write_recover(&c_nav.active_route) = target;
-                cx.refresh_windows();
-            });
-        if is_active {
-            btn = btn
-                .bg(argb_to_hsla(palette.secondary_container))
-                .border_1()
-                .border_color(argb_alpha(palette.secondary, 0.55));
-        } else {
-            btn = btn.hover(|s| s.bg(argb_alpha(palette.on_background, 0.06)));
-        }
-        rail = rail.child(btn.child(icon(*ic, px(16.0), fg)));
+        let btn = embossed_icon_button(
+            SharedString::from(format!("rail-nav-{label}")),
+            *ic,
+            36.0,
+            16.0,
+            EmbossedVariant::Neutral,
+            is_active,
+            palette,
+        )
+        .on_click(move |_, _, cx| {
+            *write_recover(&c_nav.active_route) = target;
+            cx.refresh_windows();
+        });
+        rail = rail.child(btn);
     }
 
     rail.child(div().flex_1())
-        .child(div().w(px(24.0)).h(px(1.0)).my(px(4.0)).bg(line))
+        .child(div().w(px(28.0)).my(px(4.0)).child(bar_hairline(palette)))
         .child(
-            div()
-                .id("rail-nav-Settings")
-                .cursor_pointer()
-                .w(px(36.0))
-                .h(px(36.0))
-                .rounded(px(GestuRadius::CONTROL))
-                .hover(|s| s.bg(argb_alpha(palette.on_background, 0.06)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(move |_, _, cx| {
-                    *write_recover(&ctrl_settings.active_route) = AppRoute::Settings;
-                    cx.refresh_windows();
-                })
-                .child(icon(
-                    IconName::Settings2,
-                    px(16.0),
-                    argb_to_hsla(palette.on_surface_variant),
-                )),
+            embossed_icon_button(
+                "rail-nav-Settings",
+                IconName::Settings2,
+                36.0,
+                16.0,
+                EmbossedVariant::Neutral,
+                active_route == AppRoute::Settings,
+                palette,
+            )
+            .on_click(move |_, _, cx| {
+                *write_recover(&ctrl_settings.active_route) = AppRoute::Settings;
+                cx.refresh_windows();
+            }),
         )
 }
 
@@ -214,6 +183,7 @@ pub fn render_sidebar(
     search_input: &Entity<InputState>,
     new_folder_input: &Entity<InputState>,
     folders_expanded: bool,
+    help_open: bool,
     renaming: Option<&(String, Entity<InputState>)>,
     callbacks: &SidebarCallbacks,
     cx_app: &gpui_kit::App,
@@ -388,58 +358,39 @@ pub fn render_sidebar(
                                 .items_center()
                                 .gap(px(4.0))
                                 .child(
-                                    div()
-                                        .id("new-chat-btn")
-                                        .cursor_pointer()
-                                        .px(px(9.0))
-                                        .py(px(5.0))
-                                        .rounded(px(GestuRadius::SMALL))
-                                        .bg(argb_to_hsla(palette.surface_container_high))
-                                        .border_1()
-                                        .border_color(line)
-                                        .hover(|s| {
-                                            s.bg(argb_to_hsla(palette.surface_container_highest))
-                                        })
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .text_size(px(GestuTypeScale::SMALL))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(argb_to_hsla(palette.on_background))
-                                        .on_click(move |_, _, cx| {
-                                            ctrl_new.new_conversation();
-                                            cx.refresh_windows();
-                                        })
-                                        .child(icon(
-                                            IconName::Plus,
-                                            px(13.0),
-                                            argb_to_hsla(palette.primary),
-                                        ))
-                                        .child("New"),
+                                    embossed_button(
+                                        "new-chat-btn",
+                                        "New",
+                                        Some(IconName::Plus),
+                                        EmbossedVariant::Primary,
+                                        palette,
+                                        false,
+                                    )
+                                    .h(px(30.0))
+                                    .px(px(10.0))
+                                    .gap(px(5.0))
+                                    .text_size(px(GestuTypeScale::SMALL))
+                                    .on_click(move |_, _, cx| {
+                                        ctrl_new.new_conversation();
+                                        cx.refresh_windows();
+                                    }),
                                 )
                                 .child(
-                                    div()
-                                        .id("sidebar-collapse-btn")
-                                        .cursor_pointer()
-                                        .w(px(28.0))
-                                        .h(px(28.0))
-                                        .rounded(px(GestuRadius::SMALL))
-                                        .hover(|s| s.bg(argb_alpha(palette.on_background, 0.07)))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .on_click(move |_, _, cx| {
-                                            ctrl_collapse
-                                                .sidebar_collapsed
-                                                .store(true, Ordering::SeqCst);
-                                            cx.refresh_windows();
-                                        })
-                                        .child(icon(
-                                            IconName::PanelLeftClose,
-                                            px(15.0),
-                                            argb_to_hsla(palette.on_surface_variant),
-                                        )),
+                                    embossed_icon_button(
+                                        "sidebar-collapse-btn",
+                                        IconName::PanelLeftClose,
+                                        30.0,
+                                        15.0,
+                                        EmbossedVariant::Neutral,
+                                        false,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        ctrl_collapse
+                                            .sidebar_collapsed
+                                            .store(true, Ordering::SeqCst);
+                                        cx.refresh_windows();
+                                    }),
                                 ),
                         ),
                 )
@@ -447,12 +398,8 @@ pub fn render_sidebar(
                 .child(workspace_grid)
                 // Search Input
                 .child(
-                    div()
+                    recessed_well(palette)
                         .w_full()
-                        .rounded(px(GestuRadius::CONTROL))
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .border_1()
-                        .border_color(line)
                         .px(px(8.0))
                         .py(px(1.0))
                         .flex()
@@ -474,71 +421,88 @@ pub fn render_sidebar(
                         ),
                 )
                 // Folders Dropdown Trigger
-                .child(
-                    div()
-                        .id("folder-dropdown-toggle")
-                        .cursor_pointer()
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(GestuRadius::SMALL))
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .border_1()
-                        .border_color(line)
-                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .on_click(move |_, _, cx| on_toggle_folders(cx))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(icon(
-                                    IconName::FolderOpen,
-                                    px(13.0),
-                                    argb_to_hsla(
-                                        active_folder_label.1.unwrap_or(palette.on_surface_variant),
-                                    ),
-                                ))
-                                .when_some(active_folder_label.1, |el, argb| {
-                                    el.child(
+                .child({
+                    let folder_variant = if selected_folder.is_some() || folders_expanded {
+                        EmbossedVariant::Tonal
+                    } else {
+                        EmbossedVariant::Neutral
+                    };
+                    let folder_fg = embossed_foreground(folder_variant, palette, false);
+                    let chevron_fg = if folder_variant == EmbossedVariant::Tonal {
+                        folder_fg
+                    } else {
+                        argb_to_hsla(palette.on_surface_variant)
+                    };
+                    style_embossed_surface(
+                        div()
+                            .id("folder-dropdown-toggle")
+                            .w_full()
+                            .h(px(32.0))
+                            .px(px(10.0))
+                            .rounded(px(GestuRadius::CONTROL))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .on_click(move |_, _, cx| on_toggle_folders(cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(icon(
+                                        IconName::FolderOpen,
+                                        px(13.0),
+                                        active_folder_label
+                                            .1
+                                            .map(argb_to_hsla)
+                                            .unwrap_or(chevron_fg),
+                                    ))
+                                    .when_some(active_folder_label.1, |el, argb| {
+                                        el.child(
+                                            div()
+                                                .w(px(7.0))
+                                                .h(px(7.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(GestuRadius::PILL))
+                                                .bg(argb_to_hsla(argb)),
+                                        )
+                                    })
+                                    .child(
                                         div()
-                                            .w(px(7.0))
-                                            .h(px(7.0))
-                                            .flex_shrink_0()
-                                            .rounded(px(GestuRadius::PILL))
-                                            .bg(argb_to_hsla(argb)),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(argb_to_hsla(palette.on_background))
-                                        .child(active_folder_label.0),
-                                ),
-                        )
-                        .child(icon(
-                            if folders_expanded {
-                                IconName::ChevronUp
-                            } else {
-                                IconName::ChevronDown
-                            },
-                            px(13.0),
-                            argb_to_hsla(palette.on_surface_variant),
-                        )),
-                )
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(folder_fg)
+                                            .child(active_folder_label.0),
+                                    ),
+                            )
+                            .child(icon(
+                                if folders_expanded {
+                                    IconName::ChevronUp
+                                } else {
+                                    IconName::ChevronDown
+                                },
+                                px(13.0),
+                                chevron_fg,
+                            )),
+                        folder_variant,
+                        palette,
+                        false,
+                    )
+                })
                 // Collapsible Folder List + Create Folder
                 .when(folders_expanded, |el| {
+                    let all_variant = if selected_folder.is_none() {
+                        EmbossedVariant::Tonal
+                    } else {
+                        EmbossedVariant::Ghost
+                    };
                     let mut panel = div()
                         .w_full()
                         .p(px(8.0))
@@ -549,36 +513,32 @@ pub fn render_sidebar(
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .child(
+                        .child(style_embossed_surface(
                             div()
                                 .id("folder-opt-all")
-                                .cursor_pointer()
                                 .w_full()
                                 .px(px(8.0))
                                 .py(px(5.0))
                                 .rounded(px(GestuRadius::SMALL))
-                                .when(selected_folder.is_none(), |d| {
-                                    d.bg(argb_to_hsla(palette.secondary_container))
-                                        .border_1()
-                                        .border_color(argb_alpha(palette.secondary, 0.45))
-                                })
-                                .hover(|s| s.bg(argb_alpha(palette.on_background, 0.06)))
                                 .flex()
                                 .flex_row()
                                 .justify_between()
                                 .text_size(px(12.0))
-                                .text_color(argb_to_hsla(if selected_folder.is_none() {
-                                    palette.on_secondary_container
+                                .font_weight(if selected_folder.is_none() {
+                                    FontWeight::SEMIBOLD
                                 } else {
-                                    palette.on_background
-                                }))
+                                    FontWeight::MEDIUM
+                                })
                                 .on_click(move |_, _, cx| {
                                     *write_recover(&ctrl_all_folder.selected_folder_id) = None;
                                     cx.refresh_windows();
                                 })
                                 .child("All chats")
                                 .child(format!("{}", all_cached.len())),
-                        );
+                            all_variant,
+                            palette,
+                            false,
+                        ));
 
                     for folder in &folders {
                         let fid_sel = folder.id.clone();
@@ -592,6 +552,16 @@ pub fn render_sidebar(
                         let dot_col =
                             GestuFolderColor::resolve_for_stored(&folder.color_hex, palette);
                         let is_act = selected_folder.as_deref() == Some(folder.id.as_str());
+                        let opt_variant = if is_act {
+                            EmbossedVariant::Tonal
+                        } else {
+                            EmbossedVariant::Ghost
+                        };
+                        let opt_fg = if is_act {
+                            argb_to_hsla(palette.on_secondary_container)
+                        } else {
+                            argb_to_hsla(palette.on_background)
+                        };
 
                         panel = panel.child(
                             div()
@@ -600,21 +570,14 @@ pub fn render_sidebar(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(4.0))
-                                .child(
+                                .child(style_embossed_surface(
                                     div()
                                         .id(SharedString::from(format!("folder-opt-{}", folder.id)))
-                                        .cursor_pointer()
                                         .flex_1()
                                         .min_w_0()
                                         .px(px(GestuSpacing::SM))
                                         .py(px(5.0))
                                         .rounded(px(GestuRadius::SMALL))
-                                        .when(is_act, |d| {
-                                            d.bg(argb_to_hsla(palette.secondary_container))
-                                                .border_1()
-                                                .border_color(argb_alpha(palette.secondary, 0.45))
-                                        })
-                                        .hover(|s| s.bg(argb_alpha(palette.on_background, 0.06)))
                                         .flex()
                                         .flex_row()
                                         .items_center()
@@ -646,11 +609,12 @@ pub fn render_sidebar(
                                                         .min_w_0()
                                                         .truncate()
                                                         .text_size(px(GestuTypeScale::SMALL))
-                                                        .text_color(argb_to_hsla(if is_act {
-                                                            palette.on_secondary_container
+                                                        .font_weight(if is_act {
+                                                            FontWeight::SEMIBOLD
                                                         } else {
-                                                            palette.on_background
-                                                        }))
+                                                            FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(opt_fg)
                                                         .child(folder.name.clone()),
                                                 ),
                                         )
@@ -662,27 +626,25 @@ pub fn render_sidebar(
                                                 ))
                                                 .child(format!("{count}")),
                                         ),
-                                )
+                                    opt_variant,
+                                    palette,
+                                    false,
+                                ))
                                 .child(
-                                    div()
-                                        .id(SharedString::from(format!("folder-del-{}", folder.id)))
-                                        .cursor_pointer()
-                                        .w(px(22.0))
-                                        .h(px(22.0))
-                                        .rounded(px(GestuRadius::SNUG))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .hover(|s| s.bg(argb_to_hsla(palette.error_container)))
-                                        .on_click(move |_, _, cx| {
-                                            c_del.delete_folder(&fid_del);
-                                            cx.refresh_windows();
-                                        })
-                                        .child(icon(
-                                            IconName::X,
-                                            px(12.0),
-                                            argb_to_hsla(palette.on_surface_variant),
-                                        )),
+                                    embossed_icon_button(
+                                        SharedString::from(format!("folder-del-{}", folder.id)),
+                                        IconName::X,
+                                        24.0,
+                                        12.0,
+                                        EmbossedVariant::Ghost,
+                                        false,
+                                        palette,
+                                    )
+                                    .rounded(px(GestuRadius::SNUG))
+                                    .on_click(move |_, _, cx| {
+                                        c_del.delete_folder(&fid_del);
+                                        cx.refresh_windows();
+                                    }),
                                 ),
                         );
                     }
@@ -691,21 +653,18 @@ pub fn render_sidebar(
                     panel = panel.child(
                         div()
                             .w_full()
-                            .pt(px(4.0))
+                            .pt(px(6.0))
                             .border_t_1()
                             .border_color(line)
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(6.0))
                             .child(
-                                div()
+                                recessed_well(palette)
                                     .flex_1()
                                     .min_w_0()
                                     .rounded(px(GestuRadius::SNUG))
-                                    .bg(argb_to_hsla(palette.surface_container_low))
-                                    .border_1()
-                                    .border_color(line)
                                     .px(px(6.0))
                                     .child(
                                         Input::new(new_folder_input)
@@ -714,38 +673,33 @@ pub fn render_sidebar(
                                     ),
                             )
                             .child(
-                                div()
-                                    .id("folder-create-btn")
-                                    .cursor_pointer()
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .rounded(px(GestuRadius::SNUG))
-                                    .bg(argb_to_hsla(palette.primary))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(move |_, window, cx| {
-                                        let name =
-                                            new_folder_read.read(cx).value().trim().to_string();
-                                        if !name.is_empty() {
-                                            ctrl_add_folder.upsert_folder(ConversationFolder {
-                                                id: Uuid::new_v4().to_string(),
-                                                name,
-                                                color_hex: next_folder_color
-                                                    .storage_key()
-                                                    .to_string(),
-                                            });
-                                            new_folder_clear.update(cx, |st, cx_in| {
-                                                st.set_value("", window, cx_in);
-                                            });
-                                            cx.refresh_windows();
-                                        }
-                                    })
-                                    .child(icon(
-                                        IconName::Plus,
-                                        px(13.0),
-                                        argb_to_hsla(palette.on_primary),
-                                    )),
+                                embossed_icon_button(
+                                    "folder-create-btn",
+                                    IconName::Plus,
+                                    28.0,
+                                    13.0,
+                                    EmbossedVariant::Primary,
+                                    false,
+                                    palette,
+                                )
+                                .rounded(px(GestuRadius::SNUG))
+                                .on_click(move |_, window, cx| {
+                                    let name =
+                                        new_folder_read.read(cx).value().trim().to_string();
+                                    if !name.is_empty() {
+                                        ctrl_add_folder.upsert_folder(ConversationFolder {
+                                            id: Uuid::new_v4().to_string(),
+                                            name,
+                                            color_hex: next_folder_color
+                                                .storage_key()
+                                                .to_string(),
+                                        });
+                                        new_folder_clear.update(cx, |st, cx_in| {
+                                            st.set_value("", window, cx_in);
+                                        });
+                                        cx.refresh_windows();
+                                    }
+                                }),
                             ),
                     );
 
@@ -800,44 +754,47 @@ pub fn render_sidebar(
                             .flex()
                             .flex_col()
                             .gap(px(6.0))
-                            .child(Input::new(rename_input).appearance(false).bordered(false))
+                            .child(
+                                recessed_well(palette)
+                                    .w_full()
+                                    .px(px(6.0))
+                                    .child(Input::new(rename_input).appearance(false).bordered(false)),
+                            )
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .justify_end()
-                                    .gap(px(4.0))
+                                    .gap(px(6.0))
                                     .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "ren-cancel-{}",
-                                                conv.id
-                                            )))
-                                            .cursor_pointer()
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(GestuRadius::SNUG))
-                                            .text_size(px(11.5))
-                                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                                            .hover(|s| {
-                                                s.bg(argb_alpha(palette.on_background, 0.06))
-                                            })
-                                            .on_click(move |_, _, cx| on_cancel(cx))
-                                            .child("Cancel"),
+                                        embossed_button(
+                                            SharedString::from(format!("ren-cancel-{}", conv.id)),
+                                            "Cancel",
+                                            None,
+                                            EmbossedVariant::Neutral,
+                                            palette,
+                                            false,
+                                        )
+                                        .h(px(26.0))
+                                        .px(px(9.0))
+                                        .rounded(px(GestuRadius::SNUG))
+                                        .text_size(px(11.5))
+                                        .on_click(move |_, _, cx| on_cancel(cx)),
                                     )
                                     .child(
-                                        div()
-                                            .id(SharedString::from(format!("ren-save-{}", conv.id)))
-                                            .cursor_pointer()
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(GestuRadius::SNUG))
-                                            .bg(argb_to_hsla(palette.primary))
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(argb_to_hsla(palette.on_primary))
-                                            .on_click(move |_, _, cx| on_commit(cx))
-                                            .child("Save"),
+                                        embossed_button(
+                                            SharedString::from(format!("ren-save-{}", conv.id)),
+                                            "Save",
+                                            None,
+                                            EmbossedVariant::Primary,
+                                            palette,
+                                            false,
+                                        )
+                                        .h(px(26.0))
+                                        .px(px(9.0))
+                                        .rounded(px(GestuRadius::SNUG))
+                                        .text_size(px(11.5))
+                                        .on_click(move |_, _, cx| on_commit(cx)),
                                     ),
                             );
                     }
@@ -899,12 +856,10 @@ pub fn render_sidebar(
                         });
 
                     if is_selected {
-                        row = row
-                            .bg(argb_to_hsla(palette.secondary_container))
-                            .border_1()
-                            .border_color(argb_alpha(palette.secondary, 0.45));
+                        row = apply_embossed_rest(row, EmbossedVariant::Tonal, palette, false);
                     } else {
-                        row = row.hover(|s| s.bg(argb_alpha(palette.on_background, 0.05)));
+                        row = apply_embossed_rest(row, EmbossedVariant::Ghost, palette, false)
+                            .hover(|s| style_embossed_hover(s, EmbossedVariant::Ghost, palette));
                     }
 
                     let title_color = if is_selected {
@@ -1024,63 +979,60 @@ pub fn render_sidebar(
                     .child(
                         actions_box
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("ren-{}", conv.id)))
-                                    .cursor_pointer()
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(GestuRadius::SNUG))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(argb_alpha(palette.on_background, 0.10)))
-                                    .on_click(move |_, window, cx| {
-                                        on_start_ren(
-                                            cid_ren.clone(),
-                                            title_for_ren.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })
-                                    .child(icon(IconName::Pencil, px(11.5), sub_color)),
+                                embossed_icon_button(
+                                    SharedString::from(format!("ren-{}", conv.id)),
+                                    IconName::Pencil,
+                                    22.0,
+                                    11.5,
+                                    EmbossedVariant::Ghost,
+                                    false,
+                                    palette,
+                                )
+                                .rounded(px(GestuRadius::SNUG))
+                                .on_click(move |_, window, cx| {
+                                    on_start_ren(
+                                        cid_ren.clone(),
+                                        title_for_ren.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }),
                             )
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("exp-{}", conv.id)))
-                                    .cursor_pointer()
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(GestuRadius::SNUG))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(argb_alpha(palette.on_background, 0.10)))
-                                    .on_click(move |_, _, cx| {
-                                        export_conversation_with_dialog(
-                                            &ctrl_exp,
-                                            &cid_exp,
-                                            &title_for_exp,
-                                            cx,
-                                        );
-                                    })
-                                    .child(icon(IconName::Download, px(11.5), sub_color)),
+                                embossed_icon_button(
+                                    SharedString::from(format!("exp-{}", conv.id)),
+                                    IconName::Download,
+                                    22.0,
+                                    11.5,
+                                    EmbossedVariant::Ghost,
+                                    false,
+                                    palette,
+                                )
+                                .rounded(px(GestuRadius::SNUG))
+                                .on_click(move |_, _, cx| {
+                                    export_conversation_with_dialog(
+                                        &ctrl_exp,
+                                        &cid_exp,
+                                        &title_for_exp,
+                                        cx,
+                                    );
+                                }),
                             )
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("del-{}", conv.id)))
-                                    .cursor_pointer()
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(GestuRadius::SNUG))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(argb_to_hsla(palette.error_container)))
-                                    .on_click(move |_, _, cx| {
-                                        ctrl_del.delete_conversation_with_undo(&cid_del);
-                                        cx.refresh_windows();
-                                    })
-                                    .child(icon(IconName::Trash, px(11.5), sub_color)),
+                                embossed_icon_button(
+                                    SharedString::from(format!("del-{}", conv.id)),
+                                    IconName::Trash,
+                                    22.0,
+                                    11.5,
+                                    EmbossedVariant::Ghost,
+                                    false,
+                                    palette,
+                                )
+                                .rounded(px(GestuRadius::SNUG))
+                                .on_click(move |_, _, cx| {
+                                    ctrl_del.delete_conversation_with_undo(&cid_del);
+                                    cx.refresh_windows();
+                                }),
                             ),
                     )
                 })),
@@ -1088,15 +1040,12 @@ pub fn render_sidebar(
         // 6-second Undo Delete Banner
         .when_some(undo_title, |el, title| {
             el.child(
-                div()
+                callout_shell(CalloutTone::Accent, palette)
                     .mx(px(10.0))
                     .mb(px(6.0))
                     .px(px(10.0))
                     .py(px(8.0))
                     .rounded(px(GestuRadius::CONTROL))
-                    .bg(argb_to_hsla(palette.surface_container_high))
-                    .border_1()
-                    .border_color(argb_alpha(palette.primary, 0.4))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1112,97 +1061,78 @@ pub fn render_sidebar(
                             .child(format!("Deleted \"{title}\"")),
                     )
                     .child(
-                        div()
-                            .id("undo-delete-conv")
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(GestuRadius::SNUG))
-                            .bg(argb_to_hsla(palette.primary))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(argb_to_hsla(palette.on_primary))
-                            .on_click(move |_, _, cx| {
-                                ctrl_undo.undo_last_delete();
-                                cx.refresh_windows();
-                            })
-                            .child(icon(
-                                IconName::Undo2,
-                                px(11.0),
-                                argb_to_hsla(palette.on_primary),
-                            ))
-                            .child("Undo"),
+                        embossed_button(
+                            "undo-delete-conv",
+                            "Undo",
+                            Some(IconName::Undo2),
+                            EmbossedVariant::Primary,
+                            palette,
+                            false,
+                        )
+                        .flex_shrink_0()
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .gap(px(4.0))
+                        .rounded(px(GestuRadius::SNUG))
+                        .text_size(px(11.5))
+                        .on_click(move |_, _, cx| {
+                            ctrl_undo.undo_last_delete();
+                            cx.refresh_windows();
+                        }),
                     ),
             )
         })
-        // Pinned Settings Footer (+ help `?` button beside Settings)
+        // Pinned Settings Footer (+ Side Chat & Help tactile embossed controls)
         .child(
             div()
-                .p(px(10.0))
-                .border_t_1()
-                .border_color(line)
+                .w_full()
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(div().flex_1().min_w_0().child(settings_footer_button(
-                    active_route == AppRoute::Settings,
-                    ctrl_nav_set.update_available().is_some(),
-                    palette,
-                    move || {
-                        *write_recover(&ctrl_nav_set.active_route) = AppRoute::Settings;
-                    },
-                )))
-                .child({
-                    let on_side = callbacks.on_toggle_side_chat.clone();
+                .flex_col()
+                .child(bar_hairline(palette))
+                .child(
                     div()
-                        .id("sidebar-side-chat-btn")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .w(px(36.0))
-                        .h(px(34.0))
-                        .rounded(px(GestuRadius::CONTROL))
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .border_1()
-                        .border_color(line)
-                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                        .w_full()
+                        .p(px(10.0))
                         .flex()
+                        .flex_row()
                         .items_center()
-                        .justify_center()
-                        .on_click(move |_, window, cx| on_side(window, cx))
-                        .child(icon(
-                            IconName::MessageCircle,
-                            px(16.0),
-                            argb_to_hsla(palette.on_background),
+                        .gap(px(6.0))
+                        .child(settings_footer_button(
+                            active_route == AppRoute::Settings,
+                            ctrl_nav_set.update_available().is_some(),
+                            palette,
+                            move || {
+                                *write_recover(&ctrl_nav_set.active_route) = AppRoute::Settings;
+                            },
                         ))
-                })
-                .child({
-                    let on_help = callbacks.on_open_help.clone();
-                    div()
-                        .id("sidebar-help-btn")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .w(px(36.0))
-                        .h(px(34.0))
-                        .rounded(px(GestuRadius::CONTROL))
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .border_1()
-                        .border_color(line)
-                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_background))
-                        .on_click(move |_, window, cx| on_help(window, cx))
-                        .child("?")
-                }),
+                        .child({
+                            let on_side = callbacks.on_toggle_side_chat.clone();
+                            let side_chat_open = ctrl.side_chat_is_open();
+                            embossed_icon_button(
+                                "sidebar-side-chat-btn",
+                                IconName::MessageCircle,
+                                34.0,
+                                15.0,
+                                EmbossedVariant::Neutral,
+                                side_chat_open,
+                                palette,
+                            )
+                            .on_click(move |_, window, cx| on_side(window, cx))
+                        })
+                        .child({
+                            let on_help = callbacks.on_open_help.clone();
+                            embossed_icon_button(
+                                "sidebar-help-btn",
+                                IconName::CircleQuestionMark,
+                                34.0,
+                                15.0,
+                                EmbossedVariant::Neutral,
+                                help_open,
+                                palette,
+                            )
+                            .on_click(move |_, window, cx| on_help(window, cx))
+                        }),
+                ),
         )
 }
 
@@ -1252,47 +1182,42 @@ fn workspace_nav_button(
     palette: &GestuPalette,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let fg = if active {
-        argb_to_hsla(palette.on_secondary_container)
+    let variant = if active {
+        EmbossedVariant::Tonal
+    } else {
+        EmbossedVariant::Neutral
+    };
+    let fg = embossed_foreground(variant, palette, false);
+    let ic_color = if active {
+        fg
     } else {
         argb_to_hsla(palette.on_surface_variant)
     };
-    let mut btn = div()
+    let btn = div()
         .id(SharedString::from(format!("nav-{label}")))
-        .cursor_pointer()
         .flex_1()
         .min_w_0()
+        .h(px(32.0))
         .px(px(GestuSpacing::SM))
-        .py(px(GestuSpacing::COMPACT))
-        .rounded(px(GestuRadius::SMALL))
+        .rounded(px(GestuRadius::CONTROL))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(GestuSpacing::COMPACT))
         .text_size(px(GestuTypeScale::BODY))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
         .on_click(move |_, _, cx| {
             on_press();
             cx.refresh_windows();
-        });
+        })
+        .child(icon(ic, px(14.0), ic_color))
+        .child(div().min_w_0().truncate().child(label));
 
-    if active {
-        btn = btn
-            .bg(argb_to_hsla(palette.secondary_container))
-            .border_1()
-            .border_color(argb_alpha(palette.secondary, 0.55))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(fg);
-    } else {
-        btn = btn
-            .bg(argb_to_hsla(palette.surface_container))
-            .border_1()
-            .border_color(hairline(palette))
-            .text_color(fg)
-            .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)));
-    }
-
-    btn.child(icon(ic, px(13.5), fg))
-        .child(div().min_w_0().truncate().child(label))
+    style_embossed_surface(btn, variant, palette, false)
 }
 
 fn settings_footer_button(
@@ -1301,18 +1226,19 @@ fn settings_footer_button(
     palette: &GestuPalette,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let fg = if active {
-        argb_to_hsla(palette.on_secondary_container)
+    let variant = if active {
+        EmbossedVariant::Tonal
     } else {
-        argb_to_hsla(palette.on_background)
+        EmbossedVariant::Neutral
     };
-    let mut btn = div()
+    let fg = embossed_foreground(variant, palette, false);
+    let btn = div()
         .id("nav-Settings")
         .relative()
-        .cursor_pointer()
-        .w_full()
+        .flex_1()
+        .min_w_0()
+        .h(px(34.0))
         .px(px(GestuSpacing::CONTROL))
-        .py(px(GestuSpacing::SM))
         .rounded(px(GestuRadius::CONTROL))
         .flex()
         .flex_row()
@@ -1322,55 +1248,42 @@ fn settings_footer_button(
         .on_click(move |_, _, cx| {
             on_press();
             cx.refresh_windows();
-        });
-
-    if active {
-        btn = btn
-            .bg(argb_to_hsla(palette.secondary_container))
-            .border_1()
-            .border_color(argb_alpha(palette.secondary, 0.55));
-    } else {
-        btn = btn
-            .bg(argb_to_hsla(palette.surface_container))
-            .border_1()
-            .border_color(hairline(palette))
-            .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)));
-    }
-
-    btn.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(icon(IconName::Settings2, px(15.0), fg))
-            .child(
-                div()
-                    .text_size(px(GestuTypeScale::BODY))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(fg)
-                    .child("Settings"),
-            ),
-    )
-    .child(
-        div()
-            .font_family("JetBrains Mono")
-            .text_size(px(GestuTypeScale::CAPTION))
-            .text_color(argb_to_hsla(palette.on_surface_variant))
-            .child("Ctrl+,"),
-    )
-    .when(show_badge, |el| {
-        el.child(
+        })
+        .child(
             div()
-                .absolute()
-                .top(px(4.0))
-                .right(px(4.0))
-                .w(px(6.0))
-                .h(px(6.0))
-                .rounded(px(3.0))
-                .bg(argb_to_hsla(palette.primary)),
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .child(icon(IconName::Settings2, px(15.0), fg))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(GestuTypeScale::BODY))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(fg)
+                        .child("Settings"),
+                )
+                .when(show_badge, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(GestuRadius::PILL))
+                            .bg(argb_to_hsla(palette.primary)),
+                    )
+                }),
         )
-    })
+        .child(keycap_badge("Ctrl+,", palette));
+
+    style_embossed_surface(btn, variant, palette, false)
 }
 
 /// Extracts a 1-line last-message snippet preview and compact mono metadata (`HH:MM · model`).

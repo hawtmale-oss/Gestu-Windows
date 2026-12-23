@@ -11,8 +11,10 @@ use gpui_kit::{
 use crate::icons::{IconName, icon};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::ui::tokens::{
-    GestuRadius, GestuSemantics, GestuSpacing, accent_rule, card_plate, pro_glow_card_plate,
-    row_icon_tile,
+    EmbossedVariant, GestuRadius, GestuSemantics, GestuSpacing, accent_rule, apply_embossed_rest,
+    card_plate, embossed_button, embossed_checkbox, embossed_chip, embossed_foreground,
+    hero_card_plate, pro_glow_card_plate, row_icon_tile, style_embossed_active,
+    style_embossed_hover, style_embossed_surface,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -239,13 +241,10 @@ pub fn render_onboarding(
         .justify_center()
         .p(px(28.0))
         .child(
-            div()
+            card_plate(palette)
                 .w_full()
                 .max_w(px(680.0))
                 .rounded(px(GestuRadius::SHEET))
-                .border_1()
-                .border_color(argb_to_hsla(palette.outline_variant))
-                .bg(argb_to_hsla(palette.surface_container_low))
                 .shadow_lg()
                 .p(px(28.0))
                 .flex()
@@ -269,25 +268,10 @@ pub fn render_onboarding(
                                 .children(OnboardingStep::ALL.iter().copied().map(|s| {
                                     let active = s == step;
                                     let completed = s.index() < step_idx;
-                                    div()
+                                    let pill = div()
                                         .px(px(10.0))
                                         .py(px(4.0))
                                         .rounded(px(GestuRadius::PILL))
-                                        .border_1()
-                                        .border_color(if active {
-                                            argb_alpha(palette.secondary, 0.55)
-                                        } else if completed {
-                                            argb_alpha(palette.primary, 0.30)
-                                        } else {
-                                            argb_alpha(palette.outline_variant, 0.60)
-                                        })
-                                        .bg(if active {
-                                            argb_to_hsla(palette.secondary_container)
-                                        } else if completed {
-                                            argb_alpha(palette.primary, 0.14)
-                                        } else {
-                                            argb_to_hsla(palette.surface_container)
-                                        })
                                         .flex()
                                         .flex_row()
                                         .items_center()
@@ -298,21 +282,39 @@ pub fn render_onboarding(
                                         } else {
                                             FontWeight::MEDIUM
                                         })
-                                        .text_color(if active {
-                                            argb_to_hsla(palette.on_secondary_container)
-                                        } else if completed {
-                                            argb_to_hsla(palette.primary)
-                                        } else {
-                                            argb_to_hsla(palette.on_surface_variant)
-                                        })
-                                        .when(completed, |pill| {
-                                            pill.child(icon(
+                                        .when(completed, |p_el| {
+                                            p_el.child(icon(
                                                 IconName::Check,
                                                 px(11.0),
                                                 argb_to_hsla(palette.primary),
                                             ))
                                         })
-                                        .child(s.label())
+                                        .child(s.label());
+                                    if active {
+                                        apply_embossed_rest(
+                                            pill,
+                                            EmbossedVariant::Tonal,
+                                            palette,
+                                            false,
+                                        )
+                                    } else {
+                                        pill.border_1()
+                                            .border_color(if completed {
+                                                argb_alpha(palette.primary, 0.34)
+                                            } else {
+                                                argb_alpha(palette.outline_variant, 0.60)
+                                            })
+                                            .bg(if completed {
+                                                argb_alpha(palette.primary, 0.14)
+                                            } else {
+                                                argb_to_hsla(palette.surface_container)
+                                            })
+                                            .text_color(if completed {
+                                                argb_to_hsla(palette.primary)
+                                            } else {
+                                                argb_to_hsla(palette.on_surface_variant)
+                                            })
+                                    }
                                 })),
                         )
                         .child(
@@ -329,20 +331,22 @@ pub fn render_onboarding(
                                         .child(format!("{} / {total_steps}", step_idx + 1)),
                                 )
                                 .child(
-                                    div()
-                                        .id("onboarding-skip-top")
-                                        .cursor_pointer()
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(GestuRadius::SMALL))
-                                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container)))
-                                        .text_size(px(12.0))
-                                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                                        .on_click(move |_, _, cx| {
-                                            on_skip_top(cx);
-                                            cx.refresh_windows();
-                                        })
-                                        .child("Skip"),
+                                    embossed_button(
+                                        "onboarding-skip-top",
+                                        "Skip",
+                                        None,
+                                        EmbossedVariant::Ghost,
+                                        palette,
+                                        false,
+                                    )
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(GestuRadius::SMALL))
+                                    .text_size(px(12.0))
+                                    .on_click(move |_, _, cx| {
+                                        on_skip_top(cx);
+                                        cx.refresh_windows();
+                                    }),
                                 ),
                         ),
                 )
@@ -356,7 +360,7 @@ pub fn render_onboarding(
                         render_voice_step(draft, palette, &callbacks.on_draft_change)
                     }
                     OnboardingStep::ModelSetup => {
-                        render_model_step(draft, extras, palette, line, &callbacks.on_draft_change)
+                        render_model_step(draft, extras, palette, &callbacks.on_draft_change)
                     }
                     OnboardingStep::Ready => render_ready_step(draft, extras, palette),
                 })
@@ -380,35 +384,21 @@ pub fn render_onboarding(
                                 .when_some(step.prev(), |el, prev_step| {
                                     let cb_back = on_step_back.clone();
                                     el.child(
-                                        div()
-                                            .id("onboarding-back")
-                                            .cursor_pointer()
-                                            .px(px(14.0))
-                                            .py(px(8.0))
-                                            .rounded(px(GestuRadius::CONTROL))
-                                            .border_1()
-                                            .border_color(line)
-                                            .bg(argb_to_hsla(palette.surface_container))
-                                            .hover(|s| {
-                                                s.bg(argb_to_hsla(palette.surface_container_high))
-                                            })
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(argb_to_hsla(palette.on_background))
-                                            .on_click(move |_, _, cx| {
-                                                cb_back(prev_step, cx);
-                                                cx.refresh_windows();
-                                            })
-                                            .child(icon(
-                                                IconName::ArrowLeft,
-                                                px(14.0),
-                                                argb_to_hsla(palette.on_surface_variant),
-                                            ))
-                                            .child("Back"),
+                                        embossed_button(
+                                            "onboarding-back",
+                                            "Back",
+                                            Some(IconName::ArrowLeft),
+                                            EmbossedVariant::Neutral,
+                                            palette,
+                                            false,
+                                        )
+                                        .h(px(36.0))
+                                        .px(px(14.0))
+                                        .text_size(px(13.0))
+                                        .on_click(move |_, _, cx| {
+                                            cb_back(prev_step, cx);
+                                            cx.refresh_windows();
+                                        }),
                                     )
                                 }),
                         )
@@ -421,78 +411,68 @@ pub fn render_onboarding(
                                 .when(step != OnboardingStep::Ready, |el| {
                                     let skip_cb = on_skip_footer.clone();
                                     el.child(
-                                        div()
-                                            .id("onboarding-skip-footer")
-                                            .cursor_pointer()
-                                            .px(px(12.0))
-                                            .py(px(8.0))
-                                            .rounded(px(GestuRadius::CONTROL))
-                                            .hover(|s| {
-                                                s.bg(argb_to_hsla(palette.surface_container))
-                                            })
-                                            .text_size(px(13.0))
-                                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                                            .on_click(move |_, _, cx| {
-                                                skip_cb(cx);
-                                                cx.refresh_windows();
-                                            })
-                                            .child("Skip setup"),
+                                        embossed_button(
+                                            "onboarding-skip-footer",
+                                            "Skip setup",
+                                            None,
+                                            EmbossedVariant::Ghost,
+                                            palette,
+                                            false,
+                                        )
+                                        .h(px(36.0))
+                                        .px(px(12.0))
+                                        .text_size(px(13.0))
+                                        .on_click(move |_, _, cx| {
+                                            skip_cb(cx);
+                                            cx.refresh_windows();
+                                        }),
                                     )
                                 })
                                 .child(if let Some(next_step) = step.next() {
-                                    div()
-                                        .id("onboarding-next")
-                                        .cursor_pointer()
-                                        .px(px(18.0))
-                                        .py(px(9.0))
-                                        .rounded(px(GestuRadius::PILL))
-                                        .bg(argb_to_hsla(palette.primary))
-                                        .hover(|s| s.opacity(0.90))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(argb_to_hsla(palette.on_primary))
-                                        .on_click(move |_, _, cx| {
-                                            on_step_next(next_step, cx);
-                                            cx.refresh_windows();
-                                        })
-                                        .child("Continue")
-                                        .child(icon(
-                                            IconName::ArrowRight,
-                                            px(14.0),
-                                            argb_to_hsla(palette.on_primary),
-                                        ))
-                                        .into_any_element()
+                                    embossed_button(
+                                        "onboarding-next",
+                                        "Continue",
+                                        None,
+                                        EmbossedVariant::Primary,
+                                        palette,
+                                        false,
+                                    )
+                                    .h(px(38.0))
+                                    .px(px(18.0))
+                                    .rounded(px(GestuRadius::PILL))
+                                    .text_size(px(13.0))
+                                    .on_click(move |_, _, cx| {
+                                        on_step_next(next_step, cx);
+                                        cx.refresh_windows();
+                                    })
+                                    .child(icon(
+                                        IconName::ArrowRight,
+                                        px(14.0),
+                                        embossed_foreground(
+                                            EmbossedVariant::Primary,
+                                            palette,
+                                            false,
+                                        ),
+                                    ))
+                                    .into_any_element()
                                 } else {
-                                    div()
-                                        .id("onboarding-get-started")
-                                        .cursor_pointer()
-                                        .px(px(22.0))
-                                        .py(px(9.0))
-                                        .rounded(px(GestuRadius::PILL))
-                                        .bg(argb_to_hsla(palette.primary))
-                                        .hover(|s| s.opacity(0.90))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(13.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(argb_to_hsla(palette.on_primary))
-                                        .on_click(move |_, _, cx| {
-                                            on_complete(draft_for_complete.clone(), cx);
-                                            cx.refresh_windows();
-                                        })
-                                        .child(icon(
-                                            IconName::Sparkles,
-                                            px(14.5),
-                                            argb_to_hsla(palette.on_primary),
-                                        ))
-                                        .child("Get Started")
-                                        .into_any_element()
+                                    embossed_button(
+                                        "onboarding-get-started",
+                                        "Get Started",
+                                        Some(IconName::Sparkles),
+                                        EmbossedVariant::Primary,
+                                        palette,
+                                        false,
+                                    )
+                                    .h(px(38.0))
+                                    .px(px(22.0))
+                                    .rounded(px(GestuRadius::PILL))
+                                    .text_size(px(13.5))
+                                    .on_click(move |_, _, cx| {
+                                        on_complete(draft_for_complete.clone(), cx);
+                                        cx.refresh_windows();
+                                    })
+                                    .into_any_element()
                                 }),
                         ),
                 ),
@@ -506,9 +486,11 @@ fn render_welcome_step(extras: OnboardingUiExtras, palette: &GestuPalette) -> An
         .flex()
         .flex_col()
         .gap(px(18.0))
-        // Brand hero: Horizon sun mark + Cinzel wordmark + 72x2px gold accent rule
+        // Brand hero: gold-lit hero plate with Horizon sun mark, Cinzel wordmark & accent rule
         .child(
-            div()
+            hero_card_plate(palette)
+                .w_full()
+                .p(px(22.0))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -725,7 +707,6 @@ fn render_model_step(
     draft: &OnboardingDraft,
     extras: OnboardingUiExtras,
     palette: &GestuPalette,
-    line: gpui_kit::Hsla,
     on_draft: &OnboardingDraftCallback,
 ) -> AnyElement {
     let cb_local = on_draft.clone();
@@ -815,39 +796,19 @@ fn render_model_step(
                                     draft.with_api_key_provider(Some((*id).to_string()))
                                 };
                                 let cb = on_draft.clone();
-                                div()
-                                    .id(SharedString::from(format!("onboarding-prov-{id}")))
-                                    .cursor_pointer()
-                                    .px(px(11.0))
-                                    .py(px(5.0))
-                                    .rounded(px(GestuRadius::PILL))
-                                    .border_1()
-                                    .border_color(if selected {
-                                        argb_alpha(palette.secondary, 0.60)
-                                    } else {
-                                        line
-                                    })
-                                    .bg(if selected {
-                                        argb_to_hsla(palette.secondary_container)
-                                    } else {
-                                        argb_to_hsla(palette.surface_container)
-                                    })
-                                    .text_size(px(12.0))
-                                    .font_weight(if selected {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if selected {
-                                        argb_to_hsla(palette.on_secondary_container)
-                                    } else {
-                                        argb_to_hsla(palette.on_background)
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        cb(next_draft.clone(), cx);
-                                        cx.refresh_windows();
-                                    })
-                                    .child(*label)
+                                embossed_chip(
+                                    SharedString::from(format!("onboarding-prov-{id}")),
+                                    *label,
+                                    None,
+                                    selected,
+                                    false,
+                                    palette,
+                                )
+                                .rounded(px(GestuRadius::PILL))
+                                .on_click(move |_, _, cx| {
+                                    cb(next_draft.clone(), cx);
+                                    cx.refresh_windows();
+                                })
                             })),
                     ),
             )
@@ -1062,29 +1023,17 @@ fn depth_card(
     palette: &GestuPalette,
     on_select: impl Fn(&mut App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .cursor_pointer()
+    let pal = *palette;
+    let focus_border = argb_to_hsla(palette.primary);
+    let check_id = SharedString::from(format!("{id}-check"));
+    let inner = div()
         .flex_1()
         .min_w_0()
         .p(px(14.0))
         .rounded(px(GestuRadius::CARD))
-        .border_1()
-        .border_color(if selected {
-            argb_to_hsla(palette.secondary)
-        } else {
-            argb_to_hsla(palette.outline_variant)
-        })
-        .bg(if selected {
-            argb_to_hsla(palette.secondary_container)
-        } else {
-            argb_to_hsla(palette.surface_container)
-        })
-        .hover(|s| s.opacity(0.95))
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .on_click(move |_, _, cx| on_select(cx))
         .child(
             div()
                 .flex()
@@ -1092,7 +1041,7 @@ fn depth_card(
                 .items_center()
                 .justify_between()
                 .child(row_icon_tile(palette, glyph))
-                .child(selection_indicator(selected, palette)),
+                .child(selection_indicator(check_id, selected, palette)),
         )
         .child(
             div()
@@ -1115,7 +1064,53 @@ fn depth_card(
                     palette.on_surface_variant
                 }))
                 .child(body),
-        )
+        );
+
+    if selected {
+        style_embossed_surface(inner.id(id), EmbossedVariant::Tonal, palette, false)
+            .on_click(move |_, _, cx| on_select(cx))
+    } else {
+        card_plate(palette)
+            .id(id)
+            .cursor_pointer()
+            .flex_1()
+            .min_w_0()
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .hover(move |s| style_embossed_hover(s, EmbossedVariant::Neutral, &pal))
+            .active(move |s| style_embossed_active(s, EmbossedVariant::Neutral, &pal))
+            .focus_visible(move |s| s.border_color(focus_border))
+            .on_click(move |_, _, cx| on_select(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(row_icon_tile(palette, glyph))
+                    .child(selection_indicator(
+                        SharedString::from(format!("{id}-check")),
+                        false,
+                        palette,
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(argb_to_hsla(palette.on_background))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(17.5))
+                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                    .child(body),
+            )
+    }
 }
 
 fn pillar_card(
@@ -1167,25 +1162,83 @@ fn choice_card(
     palette: &GestuPalette,
     on_select: impl Fn(&mut App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .w_full()
-        .p(px(15.0))
-        .rounded(px(GestuRadius::CARD))
-        .border_1()
-        .border_color(if selected {
-            argb_to_hsla(palette.secondary)
-        } else {
-            argb_to_hsla(palette.outline_variant)
-        })
-        .bg(if selected {
-            argb_to_hsla(palette.secondary_container)
-        } else {
-            argb_to_hsla(palette.surface_container)
-        })
-        .hover(|s| s.opacity(0.95))
+    let pal = *palette;
+    let focus_border = argb_to_hsla(palette.primary);
+    let check_id = SharedString::from(format!("{id}-check"));
+    let body_col = div()
+        .flex_1()
+        .min_w_0()
         .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(if selected {
+                            palette.on_secondary_container
+                        } else {
+                            palette.on_background
+                        }))
+                        .child(title.to_string()),
+                )
+                .when_some(badge, |row, b| {
+                    row.child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(1.5))
+                            .rounded(px(GestuRadius::SNUG))
+                            .bg(argb_to_hsla(palette.primary_container))
+                            .border_1()
+                            .border_color(argb_alpha(palette.primary, 0.35))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(argb_to_hsla(palette.on_primary_container))
+                            .child(b),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .line_height(px(18.0))
+                .text_color(argb_to_hsla(if selected {
+                    palette.on_secondary_container
+                } else {
+                    palette.on_surface_variant
+                }))
+                .child(description.to_string()),
+        );
+
+    let base = if selected {
+        style_embossed_surface(
+            div()
+                .id(id)
+                .w_full()
+                .p(px(15.0))
+                .rounded(px(GestuRadius::CARD)),
+            EmbossedVariant::Tonal,
+            palette,
+            false,
+        )
+    } else {
+        card_plate(palette)
+            .id(id)
+            .cursor_pointer()
+            .w_full()
+            .p(px(15.0))
+            .hover(move |s| style_embossed_hover(s, EmbossedVariant::Neutral, &pal))
+            .active(move |s| style_embossed_active(s, EmbossedVariant::Neutral, &pal))
+            .focus_visible(move |s| s.border_color(focus_border))
+    };
+
+    base.flex()
         .flex_row()
         .items_center()
         .justify_between()
@@ -1195,86 +1248,16 @@ fn choice_card(
             cx.refresh_windows();
         })
         .child(row_icon_tile(palette, glyph))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(if selected {
-                                    palette.on_secondary_container
-                                } else {
-                                    palette.on_background
-                                }))
-                                .child(title.to_string()),
-                        )
-                        .when_some(badge, |row, b| {
-                            row.child(
-                                div()
-                                    .px(px(7.0))
-                                    .py(px(1.5))
-                                    .rounded(px(GestuRadius::SNUG))
-                                    .bg(argb_to_hsla(palette.primary_container))
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(argb_to_hsla(palette.on_primary_container))
-                                    .child(b),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .line_height(px(18.0))
-                        .text_color(argb_to_hsla(if selected {
-                            palette.on_secondary_container
-                        } else {
-                            palette.on_surface_variant
-                        }))
-                        .child(description.to_string()),
-                ),
-        )
-        .child(selection_indicator(selected, palette))
+        .child(body_col)
+        .child(selection_indicator(check_id, selected, palette))
 }
 
-fn selection_indicator(selected: bool, palette: &GestuPalette) -> impl IntoElement {
-    div()
-        .w(px(22.0))
-        .h(px(22.0))
-        .flex_shrink_0()
-        .rounded(px(GestuRadius::PILL))
-        .border_1()
-        .border_color(if selected {
-            argb_to_hsla(palette.secondary)
-        } else {
-            argb_to_hsla(palette.outline)
-        })
-        .bg(if selected {
-            argb_to_hsla(palette.secondary)
-        } else {
-            argb_alpha(palette.background, 0.0)
-        })
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(selected, |d| {
-            d.child(icon(
-                IconName::Check,
-                px(13.0),
-                argb_to_hsla(palette.on_secondary),
-            ))
-        })
+fn selection_indicator(
+    id: SharedString,
+    selected: bool,
+    palette: &GestuPalette,
+) -> impl IntoElement {
+    embossed_checkbox(id, selected, 22.0, palette)
 }
 
 fn summary_row(

@@ -180,7 +180,8 @@ pub fn parse_hex_argb(hex: &str) -> Option<u32> {
     }
 }
 
-fn lerp_argb(a: u32, b: u32, t: f32) -> u32 {
+pub fn lerp_argb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
     let mix = |ca: u32, cb: u32| -> u32 {
         ((ca as f32) + ((cb as f32) - (ca as f32)) * t)
             .round()
@@ -190,6 +191,16 @@ fn lerp_argb(a: u32, b: u32, t: f32) -> u32 {
     let g = mix((a >> 8) & 0xFF, (b >> 8) & 0xFF);
     let bl = mix(a & 0xFF, b & 0xFF);
     0xFF00_0000 | (r << 16) | (g << 8) | bl
+}
+
+/// Blends an opaque ARGB color toward pure white by `t` (`0.0..=1.0`).
+pub fn lighten_argb(argb: u32, t: f32) -> u32 {
+    lerp_argb(argb, 0xFFFF_FFFF, t)
+}
+
+/// Blends an opaque ARGB color toward pure black by `t` (`0.0..=1.0`).
+pub fn darken_argb(argb: u32, t: f32) -> u32 {
+    lerp_argb(argb, 0xFF00_0000, t)
 }
 
 fn relative_luminance(argb: u32) -> f64 {
@@ -386,6 +397,9 @@ pub fn sync_gpui_theme(palette: &GestuPalette, cx: &mut App) {
         theme.mono_font_size = px(12.5);
         theme.radius = px(10.0);
         theme.radius_lg = px(16.0);
+        // Keep gpui-component shadows and 3px outer focus rings off: Gestu renders custom
+        // embossed shadows and crisp focus borders on its own outer containers, and borderless
+        // `Input`/`Textarea` widgets use `.appearance(false).bordered(false)` inside recessed wells.
         theme.shadow = false;
         theme.focus_ring = false;
 
@@ -1047,5 +1061,35 @@ mod tests {
                 "on_primary contrast {on_primary_vs_primary}"
             );
         }
+    }
+
+    #[test]
+    fn lerp_lighten_darken_bounds() {
+        let gold = DARK_PALETTE.primary;
+        let frost = DARK_PALETTE.secondary;
+
+        // Exact endpoints and clamping
+        assert_eq!(lerp_argb(gold, frost, 0.0), gold);
+        assert_eq!(lerp_argb(gold, frost, 1.0), frost);
+        assert_eq!(lerp_argb(gold, frost, -0.5), gold);
+        assert_eq!(lerp_argb(gold, frost, 1.5), frost);
+
+        // Midpoint preserves opaque alpha and stays between endpoints
+        let mid = lerp_argb(0xFF00_0000, 0xFFFF_FFFF, 0.5);
+        assert_eq!(mid >> 24, 0xFF);
+        assert_eq!(mid, 0xFF80_8080);
+
+        // Lighten / darken endpoints & luminance monotonicity
+        assert_eq!(lighten_argb(gold, 0.0), gold);
+        assert_eq!(lighten_argb(gold, 1.0), 0xFFFF_FFFF);
+        assert_eq!(darken_argb(gold, 0.0), gold);
+        assert_eq!(darken_argb(gold, 1.0), 0xFF00_0000);
+
+        let lighter = lighten_argb(gold, 0.25);
+        let darker = darken_argb(gold, 0.25);
+        assert!(relative_luminance(lighter) > relative_luminance(gold));
+        assert!(relative_luminance(darker) < relative_luminance(gold));
+        assert_eq!(lighter >> 24, 0xFF);
+        assert_eq!(darker >> 24, 0xFF);
     }
 }

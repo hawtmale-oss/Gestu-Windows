@@ -83,22 +83,16 @@ fn action(
     p: &GestuPalette,
     f: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    div()
-        .id(id)
-        .cursor_pointer()
+    embossed_button(id, label, None, EmbossedVariant::Neutral, p, false)
         .flex_shrink_0()
-        .whitespace_nowrap()
-        .rounded(px(7.))
+        .h(px(26.))
         .px(px(9.))
-        .py(px(5.))
+        .rounded(px(7.))
         .text_size(px(12.))
-        .bg(argb_to_hsla(p.surface_container_high))
-        .hover(|s| s.bg(argb_to_hsla(p.secondary_container)))
         .on_click(move |_, w, cx| {
             f(w, cx);
             cx.refresh_windows();
         })
-        .child(label)
         .into_any_element()
 }
 struct Row {
@@ -394,11 +388,15 @@ pub(super) fn render(
         .text_color(argb_to_hsla(p.on_background))
         .when(!msg.is_empty(), |el| {
             el.child(
-                div()
-                    .p(px(8.))
-                    .text_size(px(12.))
-                    .text_color(argb_to_hsla(p.error))
-                    .child(msg),
+                div().w_full().px(px(8.)).pt(px(8.)).child(
+                    callout_shell(CalloutTone::Error, p)
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .text_size(px(12.))
+                        .text_color(argb_to_hsla(p.on_error_container))
+                        .child(msg),
+                ),
             )
         })
         .child(body)

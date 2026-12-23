@@ -10,14 +10,19 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::{
-    App, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
+    App, BoxShadow, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder as _, px,
 };
 
 use crate::icons::{IconName, icon};
-use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
+use crate::theme::{
+    GestuPalette, argb_alpha, argb_to_hsla, darken_argb, hairline, lerp_argb, lighten_argb,
+};
 use crate::ui::tokens::{
-    GestuRadius, GestuSemantics, GestuSpacing, card_plate, pill_switch, row_icon_tile,
+    EmbossedVariant, GestuRadius, GestuSemantics, GestuSpacing, card_plate, embossed_button,
+    embossed_chip, pill_switch, recessed_well, row_icon_tile, section_icon_tile,
+    style_embossed_surface,
 };
 
 /// A search result points to one card. Keep its focus handle alive after the ring fades.
@@ -122,13 +127,40 @@ pub fn settings_card_with(
         .flex_col();
 
     if highlighted {
+        let oled = palette.is_oled();
+        let top = lerp_argb(
+            palette.surface_container,
+            palette.primary,
+            if oled { 0.11 } else if palette.dark { 0.12 } else { 0.09 },
+        );
+        let bot = if oled {
+            palette.surface_container_lowest
+        } else {
+            palette.surface_container_low
+        };
         card = card
             .border_2()
-            .border_color(argb_to_hsla(palette.primary))
-            .bg(argb_alpha(
-                palette.primary,
-                if palette.dark { 0.08 } else { 0.06 },
-            ));
+            .border_color(argb_alpha(palette.primary, if oled { 0.78 } else { 0.62 }))
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(argb_to_hsla(top), 0.0),
+                linear_color_stop(argb_to_hsla(bot), 1.0),
+            ))
+            .shadow(vec![
+                BoxShadow::new(
+                    px(0.0),
+                    px(4.0),
+                    argb_alpha(palette.primary, if oled { 0.24 } else { 0.18 }),
+                )
+                .blur_radius(px(16.0)),
+                BoxShadow::new(
+                    px(0.0),
+                    px(2.0),
+                    argb_alpha(lighten_argb(palette.primary, 0.55), 0.30),
+                )
+                .blur_radius(px(1.0))
+                .inset(),
+            ]);
     }
 
     let body = build(
@@ -150,7 +182,7 @@ pub fn settings_card_with(
     )
 }
 
-/// Card header with a 36×36 px [`tokens::row_icon_tile`], SemiBold title, and optional muted subtitle.
+/// Card header with a 36×36 px [`tokens::section_icon_tile`], SemiBold title, and optional muted subtitle.
 pub fn card_header(
     icon_name: IconName,
     title: &str,
@@ -164,7 +196,7 @@ pub fn card_header(
         .flex_row()
         .items_start()
         .gap(px(GestuSpacing::MD))
-        .child(row_icon_tile(palette, icon_name))
+        .child(section_icon_tile(icon_name, 36.0, 17.0, palette))
         .child(
             div()
                 .flex_1()
@@ -346,7 +378,7 @@ pub fn toggle_row_compact(
 }
 
 /// Selection chip (for multi-choice options like UI scale, context window, KV quant, voice presets).
-/// Uses Frost (`secondary_container` + `secondary@55%`) for selected options.
+/// Uses embossed Frost (`secondary_container` + `secondary@55%`) when active and recessed neutral when idle.
 pub fn chip_pill(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -354,36 +386,12 @@ pub fn chip_pill(
     palette: &GestuPalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement + StatefulInteractiveElement {
-    let mut chip = div()
-        .id(id.into())
-        .cursor_pointer()
-        .px(px(11.0))
-        .py(px(6.0))
-        .rounded(px(GestuRadius::CONTROL))
-        .border_1()
-        .text_size(px(12.5))
-        .on_click(move |_, win, cx| {
-            on_click(win, cx);
-        });
-
-    if active {
-        chip = chip
-            .bg(argb_to_hsla(palette.secondary_container))
-            .border_color(argb_alpha(palette.secondary, 0.55))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(argb_to_hsla(palette.on_secondary_container));
-    } else {
-        chip = chip
-            .bg(argb_to_hsla(palette.surface_container))
-            .border_color(hairline(palette))
-            .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-            .text_color(argb_to_hsla(palette.on_background));
-    }
-
-    chip.child(label.into())
+    embossed_chip(id.into(), label, None, active, false, palette).on_click(move |_, win, cx| {
+        on_click(win, cx);
+    })
 }
 
-/// Action button pill (Primary gold CTA, subtle surface secondary, or danger container).
+/// Embossed action button pill (Primary realm metal, Neutral slate/porcelain, or Danger).
 pub fn action_pill(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -395,7 +403,8 @@ pub fn action_pill(
     action_pill_icon(id, None, label, primary, danger, palette, on_click)
 }
 
-/// Action button pill with an optional leading Lucide icon.
+/// Embossed action button pill with an optional leading Lucide icon, full hover lift, and active
+/// bevel inversion.
 pub fn action_pill_icon(
     id: impl Into<SharedString>,
     leading_icon: Option<IconName>,
@@ -405,52 +414,18 @@ pub fn action_pill_icon(
     palette: &GestuPalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement + StatefulInteractiveElement {
-    let (bg, fg, border_c) = if danger {
-        (
-            argb_to_hsla(palette.error_container),
-            argb_to_hsla(palette.on_error_container),
-            argb_alpha(palette.error, 0.35),
-        )
+    let variant = if danger {
+        EmbossedVariant::Danger
     } else if primary {
-        (
-            argb_to_hsla(palette.primary),
-            argb_to_hsla(palette.on_primary),
-            argb_to_hsla(palette.primary),
-        )
+        EmbossedVariant::Primary
     } else {
-        (
-            argb_to_hsla(palette.surface_container_high),
-            argb_to_hsla(palette.on_background),
-            hairline(palette),
-        )
+        EmbossedVariant::Neutral
     };
-
-    div()
-        .id(id.into())
-        .cursor_pointer()
-        .px(px(13.0))
-        .py(px(7.0))
-        .rounded(px(GestuRadius::CONTROL))
-        .border_1()
-        .border_color(border_c)
-        .bg(bg)
-        .hover(|s| s.opacity(0.90))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .text_size(px(12.5))
-        .font_weight(if primary {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .text_color(fg)
-        .on_click(move |_, win, cx| {
+    embossed_button(id.into(), label, leading_icon, variant, palette, false).on_click(
+        move |_, win, cx| {
             on_click(win, cx);
-        })
-        .when_some(leading_icon, |el, ic| el.child(icon(ic, px(14.0), fg)))
-        .child(label.into())
+        },
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -472,41 +447,45 @@ pub fn status_badge(
     palette: &GestuPalette,
 ) -> Div {
     let sem = GestuSemantics::for_palette(palette);
-    let (bg, fg, border) = match tone {
+    let (bg_argb, fg, border) = match tone {
         BadgeTone::Ok => (
-            argb_to_hsla(sem.status_ok_container),
-            argb_to_hsla(sem.status_ok),
-            argb_alpha(sem.status_ok, 0.40),
+            sem.status_ok_container,
+            argb_to_hsla(sem.on_status_ok_container),
+            argb_alpha(sem.status_ok, if palette.is_oled() { 0.56 } else { 0.44 }),
         ),
         BadgeTone::Warn => (
-            argb_to_hsla(sem.status_warn_container),
+            sem.status_warn_container,
             argb_to_hsla(sem.on_status_warn_container),
-            argb_alpha(sem.status_warn, 0.40),
+            argb_alpha(sem.status_warn, if palette.is_oled() { 0.56 } else { 0.44 }),
         ),
         BadgeTone::Info => (
-            argb_to_hsla(sem.status_info_container),
+            sem.status_info_container,
             argb_to_hsla(sem.on_status_info_container),
-            argb_alpha(sem.status_info, 0.40),
+            argb_alpha(sem.status_info, if palette.is_oled() { 0.56 } else { 0.44 }),
         ),
         BadgeTone::Error => (
-            argb_to_hsla(palette.error_container),
+            palette.error_container,
             argb_to_hsla(palette.on_error_container),
-            argb_alpha(palette.error, 0.40),
+            argb_alpha(palette.error, if palette.is_oled() { 0.56 } else { 0.44 }),
         ),
         BadgeTone::Primary => (
-            argb_to_hsla(palette.primary_container),
+            palette.primary_container,
             argb_to_hsla(palette.on_primary_container),
-            argb_alpha(palette.primary, 0.38),
+            argb_alpha(palette.primary, if palette.is_oled() { 0.54 } else { 0.42 }),
         ),
         BadgeTone::Secondary => (
-            argb_to_hsla(palette.secondary_container),
+            palette.secondary_container,
             argb_to_hsla(palette.on_secondary_container),
-            argb_alpha(palette.secondary, 0.45),
+            argb_alpha(palette.secondary, if palette.is_oled() { 0.58 } else { 0.46 }),
         ),
         BadgeTone::Neutral => (
-            argb_to_hsla(palette.surface_container_high),
+            palette.surface_container_high,
             argb_to_hsla(palette.on_surface_variant),
-            hairline(palette),
+            if palette.is_oled() {
+                argb_to_hsla(lighten_argb(palette.outline_variant, 0.20))
+            } else {
+                hairline(palette)
+            },
         ),
     };
 
@@ -515,9 +494,25 @@ pub fn status_badge(
         .px(px(8.0))
         .py(px(3.0))
         .rounded(px(GestuRadius::SNUG))
-        .bg(bg)
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(
+                argb_to_hsla(lighten_argb(bg_argb, if palette.dark { 0.08 } else { 0.14 })),
+                0.0,
+            ),
+            linear_color_stop(argb_to_hsla(bg_argb), 1.0),
+        ))
         .border_1()
         .border_color(border)
+        .shadow(vec![
+            BoxShadow::new(
+                px(0.0),
+                px(1.75),
+                argb_alpha(0xFFFF_FFFF, if palette.dark { 0.14 } else { 0.62 }),
+            )
+            .blur_radius(px(0.5))
+            .inset(),
+        ])
         .flex()
         .flex_row()
         .items_center()
@@ -759,27 +754,66 @@ pub fn settings_slider(
                 .flex_1()
                 .min_w_0()
                 .relative()
-                .h(px(20.0))
+                .h(px(22.0))
                 .flex()
                 .flex_row()
                 .items_center()
                 .child(
+                    // Sunken groove track + gold gradient active fill.
                     div()
-                        .flex_grow(fill_weight)
-                        .h(px(4.0))
-                        .rounded(px(2.0))
-                        .bg(argb_to_hsla(palette.primary)),
+                        .w_full()
+                        .h(px(6.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .overflow_hidden()
+                        .bg(argb_to_hsla(palette.surface_container_lowest))
+                        .border_1()
+                        .border_color(if palette.is_oled() {
+                            argb_to_hsla(lighten_argb(palette.outline_variant, 0.20))
+                        } else {
+                            hairline(palette)
+                        })
+                        .shadow(vec![
+                            BoxShadow::new(
+                                px(0.0),
+                                px(1.5),
+                                argb_alpha(0xFF00_0000, if palette.dark { 0.42 } else { 0.16 }),
+                            )
+                            .blur_radius(px(2.0))
+                            .inset(),
+                        ])
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_grow(fill_weight)
+                                .h_full()
+                                .rounded(px(GestuRadius::PILL))
+                                .bg(linear_gradient(
+                                    90.0,
+                                    linear_color_stop(
+                                        argb_to_hsla(darken_argb(palette.primary, 0.08)),
+                                        0.0,
+                                    ),
+                                    linear_color_stop(
+                                        argb_to_hsla(lighten_argb(palette.primary, 0.14)),
+                                        1.0,
+                                    ),
+                                ))
+                                .shadow(vec![
+                                    BoxShadow::new(
+                                        px(0.0),
+                                        px(1.0),
+                                        argb_alpha(0xFFFF_FFFF, 0.30),
+                                    )
+                                    .blur_radius(px(0.5))
+                                    .inset(),
+                                ]),
+                        )
+                        .child(div().flex_grow(rest_weight).h_full()),
                 )
                 .child(
-                    div()
-                        .flex_grow(rest_weight)
-                        .h(px(4.0))
-                        .rounded(px(2.0))
-                        .bg(argb_to_hsla(palette.surface_container_high)),
-                )
-                .child(
-                    // Handle knob, absolutely overlaid at the value fraction:
-                    // spacer / knob / spacer row spanning the track.
+                    // Embossed circular thumb overlaid at the value fraction.
                     div()
                         .absolute()
                         .top(px(0.0))
@@ -792,13 +826,41 @@ pub fn settings_slider(
                         .child(div().flex_grow(fill_weight))
                         .child(
                             div()
-                                .w(px(14.0))
-                                .h(px(14.0))
+                                .w(px(16.0))
+                                .h(px(16.0))
                                 .flex_shrink_0()
                                 .rounded(px(GestuRadius::PILL))
-                                .bg(argb_to_hsla(palette.primary))
-                                .border_2()
-                                .border_color(argb_to_hsla(palette.on_primary)),
+                                .bg(linear_gradient(
+                                    180.0,
+                                    linear_color_stop(
+                                        argb_to_hsla(lighten_argb(palette.primary, 0.24)),
+                                        0.0,
+                                    ),
+                                    linear_color_stop(
+                                        argb_to_hsla(darken_argb(palette.primary, 0.12)),
+                                        1.0,
+                                    ),
+                                ))
+                                .border(px(1.5))
+                                .border_color(argb_to_hsla(palette.on_primary))
+                                .shadow(vec![
+                                    BoxShadow::new(
+                                        px(0.0),
+                                        px(2.0),
+                                        argb_alpha(
+                                            0xFF00_0000,
+                                            if palette.dark { 0.44 } else { 0.22 },
+                                        ),
+                                    )
+                                    .blur_radius(px(4.5)),
+                                    BoxShadow::new(
+                                        px(0.0),
+                                        px(2.0),
+                                        argb_alpha(0xFFFF_FFFF, 0.55),
+                                    )
+                                    .blur_radius(px(0.75))
+                                    .inset(),
+                                ]),
                         )
                         .child(div().flex_grow(rest_weight)),
                 )
@@ -852,67 +914,104 @@ pub fn settings_dropdown(
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     on_select: Arc<dyn Fn(usize, &mut Window, &mut App) + Send + Sync>,
 ) -> Div {
+    let trigger = style_embossed_surface(
+        div()
+            .id(format!("{id}-toggle"))
+            // GPUI dispatches Enter and Space as a click on the focused
+            // trigger. A separate key handler would toggle it twice.
+            .focusable()
+            .when_some(focus, |button, handle| button.track_focus(&handle))
+            .role(gpui_kit::Role::Button)
+            .aria_label(format!("{label}, {current_label}"))
+            .aria_expanded(open)
+            .accessibility_id(format!("{id}-toggle"))
+            .w_full()
+            .min_w_0()
+            .h(px(34.0))
+            .px(px(12.0))
+            .rounded(px(GestuRadius::CONTROL))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .on_click(move |_, win, cx| on_toggle(win, cx))
+            .child(div().flex_1().min_w_0().truncate().child(current_label))
+            .child(icon(
+                if open {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                },
+                px(14.0),
+                argb_to_hsla(palette.on_surface_variant),
+            )),
+        EmbossedVariant::Neutral,
+        palette,
+        false,
+    );
+
     let mut root = div()
         .w_full()
         .min_w_0()
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .child(
-            div()
-                .id(format!("{id}-toggle"))
-                // GPUI dispatches Enter and Space as a click on the focused
-                // trigger. A separate key handler would toggle it twice.
-                .focusable()
-                .when_some(focus, |button, handle| button.track_focus(&handle))
-                .focus_visible(|s| s.border_color(argb_to_hsla(palette.primary)))
-                .role(gpui_kit::Role::Button)
-                .aria_label(format!("{label}, {current_label}"))
-                .aria_expanded(open)
-                .accessibility_id(format!("{id}-toggle"))
-                .cursor_pointer()
-                .w_full()
-                .min_w_0()
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(GestuRadius::CONTROL))
-                .border_1()
-                .border_color(hairline(palette))
-                .bg(argb_to_hsla(palette.surface_container_high))
-                .hover(|s| s.opacity(0.90))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(argb_to_hsla(palette.on_background))
-                .on_click(move |_, win, cx| on_toggle(win, cx))
-                .child(div().flex_1().min_w_0().truncate().child(current_label))
-                .child(icon(
-                    if open {
-                        IconName::ChevronUp
-                    } else {
-                        IconName::ChevronDown
-                    },
-                    px(14.0),
-                    argb_to_hsla(palette.on_surface_variant),
-                )),
-        );
+        .child(trigger);
 
     if open {
+        let dark = palette.dark;
+        let oled = palette.is_oled();
         let panel = div()
             .w_full()
             .min_w_0()
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .p(px(4.0))
+            .p(px(5.0))
             .rounded(px(GestuRadius::CONTROL))
             .border_1()
-            .border_color(hairline(palette))
-            .bg(argb_to_hsla(palette.surface_container))
+            .border_color(if oled {
+                argb_to_hsla(lighten_argb(palette.outline_variant, 0.24))
+            } else {
+                argb_to_hsla(palette.outline_variant)
+            })
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(
+                    argb_to_hsla(if oled {
+                        palette.surface_container_low
+                    } else {
+                        palette.surface_container_high
+                    }),
+                    0.0,
+                ),
+                linear_color_stop(
+                    argb_to_hsla(if oled {
+                        palette.surface_container_lowest
+                    } else {
+                        palette.surface_container
+                    }),
+                    1.0,
+                ),
+            ))
+            .shadow(vec![
+                BoxShadow::new(
+                    px(0.0),
+                    px(6.0),
+                    argb_alpha(0xFF00_0000, if oled { 0.30 } else if dark { 0.38 } else { 0.14 }),
+                )
+                .blur_radius(px(18.0)),
+                BoxShadow::new(
+                    px(0.0),
+                    px(2.0),
+                    argb_alpha(0xFFFF_FFFF, if dark { 0.10 } else { 0.72 }),
+                )
+                .blur_radius(px(0.75))
+                .inset(),
+            ])
             .children(options.into_iter().enumerate().map(|(i, opt)| {
                 let on_select = on_select.clone();
                 let mut row = div()
@@ -923,6 +1022,7 @@ pub fn settings_dropdown(
                     .px(px(10.0))
                     .py(px(6.0))
                     .rounded(px(GestuRadius::SNUG))
+                    .border_1()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -932,13 +1032,27 @@ pub fn settings_dropdown(
                     .on_click(move |_, win, cx| on_select(i, win, cx));
                 if opt.active {
                     row = row
-                        .bg(argb_to_hsla(palette.secondary_container))
+                        .bg(linear_gradient(
+                            180.0,
+                            linear_color_stop(
+                                argb_to_hsla(lighten_argb(
+                                    palette.secondary_container,
+                                    if dark { 0.10 } else { 0.20 },
+                                )),
+                                0.0,
+                            ),
+                            linear_color_stop(argb_to_hsla(palette.secondary_container), 1.0),
+                        ))
+                        .border_color(argb_alpha(palette.secondary, 0.48))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(argb_to_hsla(palette.on_secondary_container));
                 } else {
+                    let hover_bg = argb_to_hsla(palette.surface_container_highest);
+                    let active_bg = argb_to_hsla(palette.surface_container_lowest);
                     row = row
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                        .border_color(argb_alpha(palette.surface_container, 0.0))
+                        .hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(active_bg))
                         .text_color(argb_to_hsla(palette.on_background));
                 }
                 row.child(div().flex_1().min_w_0().truncate().child(opt.label))
@@ -957,26 +1071,18 @@ pub fn settings_dropdown(
 }
 
 pub fn themed_input_box(palette: &GestuPalette, input: Input) -> Div {
-    div()
+    recessed_well(palette)
         .w_full()
         .min_w_0()
-        .rounded(px(GestuRadius::CONTROL))
-        .bg(argb_to_hsla(palette.surface_container))
-        .border_1()
-        .border_color(hairline(palette))
         .px(px(8.0))
         .py(px(2.0))
         .child(input.appearance(false).bordered(false))
 }
 
 pub fn themed_textarea_box(palette: &GestuPalette, area: Textarea) -> Div {
-    div()
+    recessed_well(palette)
         .w_full()
         .min_w_0()
-        .rounded(px(GestuRadius::CONTROL))
-        .bg(argb_to_hsla(palette.surface_container))
-        .border_1()
-        .border_color(hairline(palette))
         .p(px(8.0))
         .child(area.appearance(false).bordered(false))
 }

@@ -14,7 +14,12 @@ use serde_json::Value;
 
 use crate::icons::{IconName, icon};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
-use crate::ui::tokens::{GestuRadius, GestuSemantics, GestuSpacing};
+use crate::ui::tokens::{
+    CalloutTone, EmbossedVariant, GestuRadius, GestuSemantics, GestuSpacing, callout_box,
+    callout_shell, card_plate, embossed_button, embossed_checkbox, embossed_chip,
+    embossed_icon_button, pill_switch_compact, recessed_well, style_embossed_active,
+    style_embossed_hover, style_embossed_surface,
+};
 
 /// Per-card interactive form & toggle state shared across renders.
 #[derive(Debug, Default, Clone)]
@@ -2461,7 +2466,6 @@ pub fn render_gestu_ui_card_with_source(
     card_key: &str,
     ui_ctx: Option<&mut DynamicUiContext<'_>>,
 ) -> AnyElement {
-    let line = hairline(palette);
     if let Some(ctx) = ui_ctx.as_deref() {
         let mut guard = lock_recover(&ctx.store);
         seed_card_defaults(node, &mut guard, card_key);
@@ -2480,15 +2484,11 @@ pub fn render_gestu_ui_card_with_source(
     let card_body = if matches!(node, GestuUiNode::Card { .. }) {
         inner
     } else {
-        div()
+        card_plate(palette)
             .w_full()
             .min_w_0()
             .my(px(4.0))
             .p(px(14.0))
-            .rounded(px(GestuRadius::CARD))
-            .border_1()
-            .border_color(line)
-            .bg(argb_to_hsla(palette.surface_container_low))
             .child(inner)
             .into_any_element()
     };
@@ -2497,7 +2497,6 @@ pub fn render_gestu_ui_card_with_source(
         return card_body;
     };
 
-    let sem = GestuSemantics::for_palette(palette);
     let is_saved = lock_recover(&saved_ui_card_keys()).contains(card_key);
     let title = extract_node_title(node);
     let json_owned = json_src.to_string();
@@ -2519,63 +2518,36 @@ pub fn render_gestu_ui_card_with_source(
                 .items_center()
                 .justify_end()
                 .child(
-                    div()
-                        .id(save_btn_id)
-                        .cursor_pointer()
-                        .px(px(9.0))
-                        .py(px(4.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(if is_saved {
-                            argb_to_hsla(sem.status_ok_container)
-                        } else {
-                            argb_to_hsla(palette.surface_container)
-                        })
-                        .border_1()
-                        .border_color(if is_saved {
-                            argb_alpha(sem.status_ok, 0.45)
-                        } else {
-                            line
-                        })
-                        .hover(|s| s.opacity(0.90))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_saved {
-                            argb_to_hsla(sem.on_status_ok_container)
-                        } else {
-                            argb_to_hsla(palette.on_surface_variant)
-                        })
-                        .on_click(move |_, _, app| {
-                            crate::ui::studio::save_gestu_ui_to_studio(
-                                &title,
-                                "Gestu-UI",
-                                "Saved from chat",
-                                &json_owned,
-                            );
-                            lock_recover(&saved_ui_card_keys()).insert(ck_owned.clone());
-                            app.refresh_windows();
-                        })
-                        .child(icon(
-                            if is_saved {
-                                IconName::Check
-                            } else {
-                                IconName::Bookmark
-                            },
-                            px(11.5),
-                            if is_saved {
-                                argb_to_hsla(sem.on_status_ok_container)
-                            } else {
-                                argb_to_hsla(palette.on_surface_variant)
-                            },
-                        ))
-                        .child(if is_saved {
+                    embossed_chip(
+                        save_btn_id,
+                        if is_saved {
                             "Saved to Studio"
                         } else {
                             "Save to Studio"
+                        },
+                        Some(if is_saved {
+                            IconName::Check
+                        } else {
+                            IconName::Bookmark
                         }),
+                        is_saved,
+                        false,
+                        palette,
+                    )
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .text_size(px(11.0))
+                    .on_click(move |_, _, app| {
+                        crate::ui::studio::save_gestu_ui_to_studio(
+                            &title,
+                            "Gestu-UI",
+                            "Saved from chat",
+                            &json_owned,
+                        );
+                        lock_recover(&saved_ui_card_keys()).insert(ck_owned.clone());
+                        app.refresh_windows();
+                    }),
                 ),
         )
         .into_any_element()
@@ -2590,7 +2562,6 @@ pub fn render_gestu_ui_preview(
     store: Arc<Mutex<DynamicUiStore>>,
     on_callback: UiCallbackFn,
 ) -> AnyElement {
-    let line = hairline(palette);
     {
         let mut guard = lock_recover(&store);
         seed_card_defaults(node, &mut guard, card_key);
@@ -2608,14 +2579,10 @@ pub fn render_gestu_ui_preview(
     if matches!(node, GestuUiNode::Card { .. }) {
         inner
     } else {
-        div()
+        card_plate(palette)
             .w_full()
             .min_w_0()
             .p(px(GestuSpacing::MD))
-            .rounded(px(GestuRadius::CARD))
-            .border_1()
-            .border_color(line)
-            .bg(argb_to_hsla(palette.surface_container_low))
             .child(inner)
             .into_any_element()
     }
@@ -3148,16 +3115,13 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 inner = inner.child(render_node(ch, st));
             }
             let card_id = st.alloc_id("card");
-            let mut card = div()
+            let pal = *palette;
+            let mut card = card_plate(palette)
                 .id(card_id)
                 .w_full()
                 .min_w_0()
                 .my(px(2.0))
                 .p(px(14.0))
-                .rounded(px(14.0))
-                .border_1()
-                .border_color(line)
-                .bg(argb_to_hsla(palette.surface_container_low))
                 .child(inner);
             if let Some(act) = action.clone()
                 && let Some((store, inputs, cb)) = st.action_handles()
@@ -3165,7 +3129,8 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 let ck = st.card_key.clone();
                 card = card
                     .cursor_pointer()
-                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container)))
+                    .hover(move |s| style_embossed_hover(s, EmbossedVariant::Neutral, &pal))
+                    .active(move |s| style_embossed_active(s, EmbossedVariant::Neutral, &pal))
                     .on_click(move |_, window, cx| {
                         execute_action(&act, &ck, &store, &inputs, &cb, window, cx);
                     });
@@ -3342,13 +3307,10 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 .as_deref()
                 .and_then(|i| st.get_value(i))
                 .unwrap_or_else(|| value.clone());
-            div()
+            card_plate(palette)
                 .min_w(px(120.0))
                 .p(px(12.0))
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(line)
-                .bg(argb_to_hsla(palette.surface_container))
+                .rounded(px(GestuRadius::CHIP))
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
@@ -3406,84 +3368,19 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             severity,
             ..
         } => {
-            let (bg, border, fg, icon) = match severity {
-                AlertSeverityKind::Info => (
-                    argb_alpha(palette.primary_container, 0.7),
-                    argb_alpha(palette.primary, 0.45),
-                    argb_to_hsla(palette.on_primary_container),
-                    "ℹ",
-                ),
-                AlertSeverityKind::Success => (
-                    argb_alpha(palette.tertiary, 0.16),
-                    argb_alpha(palette.tertiary, 0.45),
-                    argb_to_hsla(palette.on_background),
-                    "✓",
-                ),
-                AlertSeverityKind::Warning => (
-                    argb_alpha(palette.secondary, 0.16),
-                    argb_alpha(palette.secondary, 0.5),
-                    argb_to_hsla(palette.on_background),
-                    "⚠",
-                ),
-                AlertSeverityKind::Error => (
-                    argb_to_hsla(palette.error_container),
-                    argb_alpha(palette.error, 0.5),
-                    argb_to_hsla(palette.on_error_container),
-                    "✕",
-                ),
+            let tone = match severity {
+                AlertSeverityKind::Info => CalloutTone::Info,
+                AlertSeverityKind::Success => CalloutTone::Success,
+                AlertSeverityKind::Warning => CalloutTone::Warning,
+                AlertSeverityKind::Error => CalloutTone::Error,
             };
-            div()
-                .w_full()
-                .min_w_0()
-                .p(px(12.0))
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(border)
-                .bg(bg)
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(fg)
-                        .child(icon),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .when_some(title.clone(), |el, t| {
-                            el.child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(fg)
-                                    .child(t),
-                            )
-                        })
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(fg)
-                                .child(message.clone()),
-                        ),
-                )
-                .into_any_element()
+            callout_box(tone, None, title.as_deref(), message.clone(), palette).into_any_element()
         }
-        GestuUiNode::Quote { text, source, .. } => div()
+        GestuUiNode::Quote { text, source, .. } => callout_shell(CalloutTone::Accent, palette)
             .w_full()
             .min_w_0()
-            .pl(px(12.0))
-            .py(px(4.0))
-            .border_l_2()
-            .border_color(argb_to_hsla(palette.primary))
+            .px(px(14.0))
+            .py(px(10.0))
             .flex()
             .flex_col()
             .gap(px(4.0))
@@ -3491,6 +3388,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 div()
                     .italic()
                     .text_size(px(13.5))
+                    .line_height(px(20.0))
                     .text_color(argb_to_hsla(palette.on_background))
                     .child(text.clone()),
             )
@@ -3534,21 +3432,23 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                                 .child(language.clone().unwrap_or_else(|| "code".into())),
                         )
                         .child(
-                            div()
-                                .id(copy_id)
-                                .cursor_pointer()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
-                                .text_size(px(11.0))
-                                .text_color(argb_to_hsla(palette.on_surface_variant))
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        code_copy.clone(),
-                                    ));
-                                })
-                                .child("Copy"),
+                            embossed_button(
+                                copy_id,
+                                "Copy",
+                                Some(IconName::Copy),
+                                EmbossedVariant::Ghost,
+                                palette,
+                                false,
+                            )
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(GestuRadius::SNUG))
+                            .text_size(px(11.0))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    code_copy.clone(),
+                                ));
+                            }),
                         ),
                 )
                 .child(
@@ -3850,45 +3750,24 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             ..
         } => {
             let btn_id = st.alloc_id("btn");
-            let mut btn = div()
-                .id(btn_id)
-                .px(px(14.0))
-                .py(px(7.0))
-                .rounded(px(9.0))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD);
-            btn = match variant {
-                ButtonVariantKind::Filled => btn
-                    .bg(argb_to_hsla(palette.primary))
-                    .text_color(argb_to_hsla(palette.on_primary))
-                    .hover(|s| s.bg(argb_alpha(palette.primary, 0.86))),
-                ButtonVariantKind::Tonal => btn
-                    .bg(argb_to_hsla(palette.primary_container))
-                    .text_color(argb_to_hsla(palette.on_primary_container))
-                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high))),
-                ButtonVariantKind::Outlined => btn
-                    .border_1()
-                    .border_color(argb_to_hsla(palette.outline))
-                    .text_color(argb_to_hsla(palette.on_background))
-                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high))),
-                ButtonVariantKind::Text => btn
-                    .text_color(argb_to_hsla(palette.primary))
-                    .hover(|s| s.bg(argb_alpha(palette.primary, 0.1))),
+            let emb_variant = match variant {
+                ButtonVariantKind::Filled => EmbossedVariant::Primary,
+                ButtonVariantKind::Tonal => EmbossedVariant::Tonal,
+                ButtonVariantKind::Outlined => EmbossedVariant::Neutral,
+                ButtonVariantKind::Text => EmbossedVariant::Ghost,
             };
-            if *enabled {
-                btn = btn.cursor_pointer();
-                if let Some(act) = action.clone()
-                    && let Some((store, inputs, cb)) = st.action_handles()
-                {
-                    let ck = st.card_key.clone();
-                    btn = btn.on_click(move |_, window, cx| {
-                        execute_action(&act, &ck, &store, &inputs, &cb, window, cx);
-                    });
-                }
-            } else {
-                btn = btn.opacity(0.45);
+            let mut btn =
+                embossed_button(btn_id, label.clone(), None, emb_variant, palette, !*enabled);
+            if *enabled
+                && let Some(act) = action.clone()
+                && let Some((store, inputs, cb)) = st.action_handles()
+            {
+                let ck = st.card_key.clone();
+                btn = btn.on_click(move |_, window, cx| {
+                    execute_action(&act, &ck, &store, &inputs, &cb, window, cx);
+                });
             }
-            btn.child(label.clone()).into_any_element()
+            btn.into_any_element()
         }
         GestuUiNode::TextInput {
             id,
@@ -3929,12 +3808,8 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                         .clone()
                 };
                 wrap = wrap.child(
-                    div()
+                    recessed_well(palette)
                         .w_full()
-                        .rounded(px(8.0))
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .border_1()
-                        .border_color(line)
                         .px(px(8.0))
                         .py(px(2.0))
                         .child(Input::new(&entity).appearance(false).bordered(false)),
@@ -3943,12 +3818,8 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 let existing = lock_recover(&inputs_arc).get(&input_key).cloned();
                 if let Some(entity) = existing {
                     wrap = wrap.child(
-                        div()
+                        recessed_well(palette)
                             .w_full()
-                            .rounded(px(8.0))
-                            .bg(argb_to_hsla(palette.surface_container))
-                            .border_1()
-                            .border_color(line)
                             .px(px(8.0))
                             .py(px(2.0))
                             .child(Input::new(&entity).appearance(false).bordered(false)),
@@ -3967,14 +3838,10 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                         .or_else(|| placeholder.clone())
                         .unwrap_or_default();
                     wrap = wrap.child(
-                        div()
+                        recessed_well(palette)
                             .id(el_id)
                             .cursor_text()
                             .w_full()
-                            .rounded(px(8.0))
-                            .bg(argb_to_hsla(palette.surface_container))
-                            .border_1()
-                            .border_color(line)
                             .px(px(10.0))
                             .py(px(6.0))
                             .text_size(px(13.0))
@@ -4000,12 +3867,8 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 }
             } else {
                 wrap = wrap.child(
-                    div()
+                    recessed_well(palette)
                         .w_full()
-                        .rounded(px(8.0))
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .border_1()
-                        .border_color(line)
                         .px(px(10.0))
                         .py(px(6.0))
                         .text_size(px(13.0))
@@ -4028,34 +3891,16 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
         } => {
             let current = st.get_value(id).map(|v| v == "true").unwrap_or(*checked);
             let el_id = st.alloc_id("chk");
+            let box_id = st.alloc_id("chk-box");
             let mut row = div()
                 .id(el_id)
                 .cursor_pointer()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(10.0))
                 .py(px(3.0))
-                .child(
-                    div()
-                        .w(px(16.0))
-                        .h(px(16.0))
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(if current {
-                            argb_to_hsla(palette.primary)
-                        } else {
-                            argb_to_hsla(palette.outline)
-                        })
-                        .when(current, |el| el.bg(argb_to_hsla(palette.primary)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(argb_to_hsla(palette.on_primary))
-                        .child(if current { "✓" } else { "" }),
-                )
+                .child(embossed_checkbox(box_id, current, 20.0, palette))
                 .child(
                     div()
                         .text_size(px(13.5))
@@ -4083,50 +3928,34 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             ..
         } => {
             let current = st.get_value(id).map(|v| v == "true").unwrap_or(*checked);
-            let el_id = st.alloc_id("sw");
-            let mut row =
-                div()
-                    .id(el_id)
-                    .cursor_pointer()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .py(px(3.0))
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .text_color(argb_to_hsla(palette.on_background))
-                            .child(label.clone()),
-                    )
-                    .child(
-                        div()
-                            .w(px(34.0))
-                            .h(px(20.0))
-                            .rounded(px(999.0))
-                            .p(px(2.0))
-                            .bg(if current {
-                                argb_to_hsla(palette.primary)
-                            } else {
-                                argb_to_hsla(palette.surface_container_highest)
-                            })
-                            .flex()
-                            .flex_row()
-                            .when(current, |el| el.justify_end())
-                            .child(div().w(px(16.0)).h(px(16.0)).rounded(px(999.0)).bg(
-                                if current {
-                                    argb_to_hsla(palette.on_primary)
-                                } else {
-                                    argb_to_hsla(palette.on_surface_variant)
-                                },
-                            )),
-                    );
-            if let Some(store) = st.store_clone() {
+            let lbl_id = st.alloc_id("sw-lbl");
+            let sw_id = st.alloc_id("sw");
+            let store_opt = st.store_clone();
+            let store_sw = store_opt.clone();
+            let ck_sw = st.card_key.clone();
+            let fid_sw = id.clone();
+            let switch_el = pill_switch_compact(sw_id, current, palette, move |_, cx| {
+                if let Some(ref store) = store_sw {
+                    let mut guard = lock_recover(store);
+                    guard
+                        .card_mut(&ck_sw)
+                        .values
+                        .insert(fid_sw.clone(), (!current).to_string());
+                    cx.refresh_windows();
+                }
+            });
+            let mut lbl_el = div()
+                .id(lbl_id)
+                .flex_1()
+                .min_w_0()
+                .cursor_pointer()
+                .text_size(px(13.5))
+                .text_color(argb_to_hsla(palette.on_background))
+                .child(label.clone());
+            if let Some(store) = store_opt {
                 let ck = st.card_key.clone();
                 let fid = id.clone();
-                row = row.on_click(move |_, _, cx| {
+                lbl_el = lbl_el.on_click(move |_, _, cx| {
                     let mut guard = lock_recover(&store);
                     guard
                         .card_mut(&ck)
@@ -4135,7 +3964,17 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                     cx.refresh_windows();
                 });
             }
-            row.into_any_element()
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .py(px(3.0))
+                .child(lbl_el)
+                .child(switch_el)
+                .into_any_element()
         }
         GestuUiNode::Select {
             id,
@@ -4161,30 +4000,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                     .as_deref()
                     .is_some_and(|c| c == opt.value.as_str() || c == opt.label.as_str());
                 let opt_id = st.alloc_id("sel");
-                let mut pill = div()
-                    .id(opt_id)
-                    .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(if is_sel {
-                        argb_to_hsla(palette.primary)
-                    } else {
-                        line
-                    })
-                    .bg(if is_sel {
-                        argb_to_hsla(palette.primary_container)
-                    } else {
-                        argb_to_hsla(palette.surface_container)
-                    })
-                    .text_size(px(12.5))
-                    .text_color(if is_sel {
-                        argb_to_hsla(palette.on_primary_container)
-                    } else {
-                        argb_to_hsla(palette.on_background)
-                    })
-                    .child(opt.label.clone());
+                let mut pill = embossed_chip(opt_id, opt.label.clone(), None, is_sel, false, palette);
                 if let Some(store) = st.store_clone() {
                     let ck = st.card_key.clone();
                     let fid = id.clone();
@@ -4240,31 +4056,16 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                         .is_some_and(|v| v == chip.value.as_str() || v == chip.label.as_str())
                 };
                 let chip_id = st.alloc_id("chip");
-                let mut el = div()
-                    .id(chip_id)
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(999.0))
-                    .border_1()
-                    .border_color(if is_sel {
-                        argb_to_hsla(palette.primary)
-                    } else {
-                        line
-                    })
-                    .bg(if is_sel {
-                        argb_to_hsla(palette.primary_container)
-                    } else {
-                        argb_to_hsla(palette.surface_container)
-                    })
-                    .text_size(px(12.0))
-                    .text_color(if is_sel {
-                        argb_to_hsla(palette.on_primary_container)
-                    } else {
-                        argb_to_hsla(palette.on_background)
-                    })
-                    .child(chip.label.clone());
                 if *selectable {
-                    el = el.cursor_pointer();
+                    let mut el = embossed_chip(
+                        chip_id,
+                        chip.label.clone(),
+                        None,
+                        is_sel,
+                        false,
+                        palette,
+                    )
+                    .rounded(px(GestuRadius::PILL));
                     if let Some(store) = st.store_clone() {
                         let ck = st.card_key.clone();
                         let fid = id.clone();
@@ -4290,8 +4091,19 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                             cx.refresh_windows();
                         });
                     }
+                    row = row.child(el);
+                } else {
+                    row = row.child(
+                        recessed_well(palette)
+                            .id(chip_id)
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(GestuRadius::PILL))
+                            .text_size(px(12.0))
+                            .text_color(argb_to_hsla(palette.on_background))
+                            .child(chip.label.clone()),
+                    );
                 }
-                row = row.child(el);
             }
             wrap.child(row).into_any_element()
         }
@@ -4315,52 +4127,45 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                         .child(lbl.clone()),
                 );
             }
+            let pal = *palette;
             for opt in options {
                 let is_sel = current.iter().any(|v| v == &opt.value);
                 let opt_id = st.alloc_id("choice-opt");
-                let mut row = div()
-                    .id(opt_id)
-                    .cursor_pointer()
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(if is_sel {
-                        argb_to_hsla(palette.primary)
-                    } else {
-                        line
-                    })
-                    .bg(if is_sel {
-                        argb_alpha(palette.primary_container, 0.7)
-                    } else {
-                        argb_to_hsla(palette.surface_container)
-                    })
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .mt(px(2.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(if is_sel {
-                                argb_to_hsla(palette.primary)
-                            } else {
-                                argb_to_hsla(palette.outline)
-                            })
-                            .when(is_sel, |el| el.bg(argb_to_hsla(palette.primary)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(argb_to_hsla(palette.on_primary))
-                            .child(if is_sel { "✓" } else { "" }),
-                    )
+                let chk_id = st.alloc_id("choice-chk");
+                let mut row = if is_sel {
+                    let base = div()
+                        .id(opt_id)
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(GestuRadius::CHIP))
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(10.0));
+                    style_embossed_surface(base, EmbossedVariant::Tonal, palette, false)
+                } else {
+                    recessed_well(palette)
+                        .id(opt_id)
+                        .cursor_pointer()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(GestuRadius::CHIP))
+                        .hover(move |s| style_embossed_hover(s, EmbossedVariant::Neutral, &pal))
+                        .active(move |s| style_embossed_active(s, EmbossedVariant::Neutral, &pal))
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(10.0))
+                };
+                row = row
+                    .child(div().mt(px(1.0)).child(embossed_checkbox(
+                        chk_id,
+                        is_sel,
+                        20.0,
+                        palette,
+                    )))
                     .child(
                         div()
                             .flex_1()
@@ -4371,15 +4176,27 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                             .child(
                                 div()
                                     .text_size(px(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(argb_to_hsla(palette.on_background))
+                                    .font_weight(if is_sel {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_sel {
+                                        argb_to_hsla(palette.on_secondary_container)
+                                    } else {
+                                        argb_to_hsla(palette.on_background)
+                                    })
                                     .child(opt.label.clone()),
                             )
                             .when_some(opt.detail.clone(), |el, d| {
                                 el.child(
                                     div()
                                         .text_size(px(12.0))
-                                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                                        .text_color(if is_sel {
+                                            argb_alpha(palette.on_secondary_container, 0.82)
+                                        } else {
+                                            argb_to_hsla(palette.on_surface_variant)
+                                        })
                                         .child(d),
                                 )
                             }),
@@ -4408,18 +4225,14 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             }
             let confirm_id = st.alloc_id("choice-confirm");
             let act = resolve_choice_action(id, action.as_ref());
-            let mut confirm_btn = div()
-                .id(confirm_id)
-                .cursor_pointer()
-                .px(px(14.0))
-                .py(px(7.0))
-                .rounded(px(9.0))
-                .bg(argb_to_hsla(palette.primary))
-                .hover(|s| s.bg(argb_alpha(palette.primary, 0.86)))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(argb_to_hsla(palette.on_primary))
-                .child(confirm_label.clone().unwrap_or_else(|| "Confirm".into()));
+            let mut confirm_btn = embossed_button(
+                confirm_id,
+                confirm_label.clone().unwrap_or_else(|| "Confirm".into()),
+                Some(IconName::Check),
+                EmbossedVariant::Primary,
+                palette,
+                false,
+            );
             if let Some((store, inputs, cb)) = st.action_handles() {
                 let ck = st.card_key.clone();
                 let fid = id.clone();
@@ -4460,24 +4273,24 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             };
             let dec_id = st.alloc_id("sl-dec");
             let inc_id = st.alloc_id("sl-inc");
-            let mut dec = div()
-                .id(dec_id)
-                .cursor_pointer()
-                .px(px(8.0))
-                .py(px(2.0))
-                .rounded(px(6.0))
-                .bg(argb_to_hsla(palette.surface_container_high))
-                .text_size(px(13.0))
-                .child("−");
-            let mut inc = div()
-                .id(inc_id)
-                .cursor_pointer()
-                .px(px(8.0))
-                .py(px(2.0))
-                .rounded(px(6.0))
-                .bg(argb_to_hsla(palette.surface_container_high))
-                .text_size(px(13.0))
-                .child("+");
+            let mut dec = embossed_icon_button(
+                dec_id,
+                IconName::Minus,
+                28.0,
+                14.0,
+                EmbossedVariant::Neutral,
+                false,
+                palette,
+            );
+            let mut inc = embossed_icon_button(
+                inc_id,
+                IconName::Plus,
+                28.0,
+                14.0,
+                EmbossedVariant::Neutral,
+                false,
+                palette,
+            );
             if let Some(store) = st.store_clone() {
                 let s1 = store.clone();
                 let ck1 = st.card_key.clone();
@@ -4506,7 +4319,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .child(
                     div()
                         .flex()
@@ -4515,7 +4328,13 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                         .text_size(px(12.5))
                         .text_color(argb_to_hsla(palette.on_surface_variant))
                         .child(label.clone().unwrap_or_else(|| id.clone()))
-                        .child(format!("{current:.1}")),
+                        .child(
+                            div()
+                                .font_family("JetBrains Mono")
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(palette.primary))
+                                .child(format!("{current:.1}")),
+                        ),
                 )
                 .child(
                     div()
@@ -4526,16 +4345,16 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                         .gap(px(8.0))
                         .child(dec)
                         .child(
-                            div()
+                            recessed_well(palette)
                                 .flex_1()
-                                .h(px(6.0))
-                                .rounded(px(999.0))
-                                .bg(argb_to_hsla(palette.surface_container_high))
+                                .h(px(7.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .overflow_hidden()
                                 .child(
                                     div()
                                         .h_full()
                                         .w(gpui_kit::relative(frac))
-                                        .rounded(px(999.0))
+                                        .rounded(px(GestuRadius::PILL))
                                         .bg(argb_to_hsla(palette.primary)),
                                 ),
                         )
@@ -4567,29 +4386,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             for (idx, t) in tabs.iter().enumerate() {
                 let is_act = idx == active;
                 let tid = st.alloc_id("tab");
-                let mut pill = div()
-                    .id(tid)
-                    .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
-                    .bg(if is_act {
-                        argb_to_hsla(palette.primary_container)
-                    } else {
-                        argb_to_hsla(palette.surface_container)
-                    })
-                    .text_size(px(12.5))
-                    .font_weight(if is_act {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if is_act {
-                        argb_to_hsla(palette.on_primary_container)
-                    } else {
-                        argb_to_hsla(palette.on_surface_variant)
-                    })
-                    .child(t.label.clone());
+                let mut pill = embossed_chip(tid, t.label.clone(), None, is_act, false, palette);
                 if let Some(store) = st.store_clone() {
                     let ck = st.card_key.clone();
                     let tk = tab_key.clone();
@@ -4796,23 +4593,41 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 })
                 .unwrap_or(*expanded);
             let hdr_id = st.alloc_id("acc");
-            let mut hdr = div()
-                .id(hdr_id)
-                .cursor_pointer()
-                .w_full()
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(8.0))
-                .bg(argb_to_hsla(palette.surface_container))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(argb_to_hsla(palette.on_background))
-                .child(title.clone())
-                .child(if is_open { "▴" } else { "▾" });
+            let mut hdr = style_embossed_surface(
+                div()
+                    .id(hdr_id)
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(GestuRadius::CONTROL))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM),
+                if is_open {
+                    EmbossedVariant::Tonal
+                } else {
+                    EmbossedVariant::Neutral
+                },
+                palette,
+                false,
+            )
+            .child(title.clone())
+            .child(icon(
+                if is_open {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                },
+                px(14.0),
+                argb_to_hsla(if is_open {
+                    palette.on_secondary_container
+                } else {
+                    palette.on_surface_variant
+                }),
+            ));
             if let Some(store) = st.store_clone() {
                 let ck = st.card_key.clone();
                 let ak = acc_key.clone();

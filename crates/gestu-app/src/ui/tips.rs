@@ -13,14 +13,17 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyElement, App, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, Window, div, px,
 };
 
 use crate::icons::{IconName, icon};
 use crate::state::AppController;
-use crate::theme::{GestuPalette, argb_to_hsla, hairline};
-use crate::ui::tokens::{GestuRadius, GestuSpacing};
+use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla};
+use crate::ui::tokens::{
+    CalloutTone, EmbossedVariant, GestuRadius, GestuSemantics, GestuSpacing, callout_shell,
+    embossed_button, embossed_icon_button,
+};
 
 /// One contextual tip. `id` is the persisted dismissal key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,76 +110,78 @@ pub fn render_tip_bar(
     callbacks: &TipCallbacks,
 ) -> Option<AnyElement> {
     let tip = active_tip(ctrl)?;
-    let line = hairline(palette);
+    let sem = GestuSemantics::for_palette(palette);
     let ctrl_dismiss = ctrl.clone();
     let tip_id = tip.id;
     let on_open_help = callbacks.on_open_help.clone();
 
     Some(
-        div()
+        callout_shell(CalloutTone::Info, palette)
             .id("project-tip-bar")
             .w_full()
             .min_w_0()
             .px(px(GestuSpacing::MD))
             .py(px(GestuSpacing::SM))
-            .rounded(px(GestuRadius::CONTROL))
-            .bg(argb_to_hsla(palette.surface_container))
-            .border_1()
-            .border_color(line)
             .flex()
             .flex_row()
             .items_center()
             .gap(px(GestuSpacing::SM))
-            .child(icon(
-                IconName::Lightbulb,
-                px(14.0),
-                argb_to_hsla(palette.primary),
-            ))
+            .child(
+                div()
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .flex_shrink_0()
+                    .rounded(px(GestuRadius::SMALL))
+                    .bg(argb_alpha(sem.status_info, if palette.dark { 0.18 } else { 0.14 }))
+                    .border_1()
+                    .border_color(argb_alpha(sem.status_info, 0.38))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(
+                        IconName::Lightbulb,
+                        px(14.0),
+                        argb_to_hsla(sem.status_info),
+                    )),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .text_size(px(12.5))
                     .line_height(px(17.0))
-                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                    .text_color(argb_to_hsla(palette.on_background))
                     .child(tip.text),
             )
             .child(
-                div()
-                    .id("tip-learn-more-btn")
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(GestuRadius::SMALL))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(argb_to_hsla(palette.on_background))
-                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                    .on_click(move |_, window, app| on_open_help(window, app))
-                    .child(LEARN_MORE_LABEL),
+                embossed_button(
+                    "tip-learn-more-btn",
+                    LEARN_MORE_LABEL,
+                    None,
+                    EmbossedVariant::Neutral,
+                    palette,
+                    false,
+                )
+                .flex_shrink_0()
+                .h(px(28.0))
+                .px(px(10.0))
+                .text_size(px(12.0))
+                .on_click(move |_, window, app| on_open_help(window, app)),
             )
             .child(
-                div()
-                    .id("tip-dismiss-btn")
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .rounded(px(GestuRadius::SMALL))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                    .on_click(move |_, _, app| {
-                        ctrl_dismiss.settings.dismiss_tip(tip_id);
-                        app.refresh_windows();
-                    })
-                    .child(icon(
-                        IconName::X,
-                        px(12.0),
-                        argb_to_hsla(palette.on_surface_variant),
-                    )),
+                embossed_icon_button(
+                    "tip-dismiss-btn",
+                    IconName::X,
+                    28.0,
+                    13.0,
+                    EmbossedVariant::Ghost,
+                    false,
+                    palette,
+                )
+                .on_click(move |_, _, app| {
+                    ctrl_dismiss.settings.dismiss_tip(tip_id);
+                    app.refresh_windows();
+                }),
             )
             .into_any_element(),
     )

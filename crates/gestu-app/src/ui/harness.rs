@@ -30,7 +30,9 @@ use crate::icons::{IconName, icon};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::ui::markdown::{SyntaxTokenKind, highlight_code, render_markdown};
 use crate::ui::tokens::{
-    GestuRadius, GestuSemantics, GestuSpacing, accent_rule, bar_hairline, card_plate, row_icon_tile,
+    CalloutTone, EmbossedVariant, GestuRadius, GestuSemantics, GestuSpacing, accent_rule,
+    bar_hairline, callout_shell, card_plate, embossed_button, embossed_chip, embossed_icon_button,
+    recessed_well, row_icon_tile, style_embossed_active, style_embossed_hover,
 };
 
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
@@ -1607,38 +1609,27 @@ fn render_top_bar(
                     )
                 })
                 .child(
-                    div()
-                        .id("harness-open-folder")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(GestuRadius::SMALL))
-                        .border_1()
-                        .border_color(line)
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .whitespace_nowrap()
-                        .text_size(px(12.0))
-                        .text_color(argb_to_hsla(palette.on_background))
-                        .on_click(move |_, _, cx| {
-                            let st = st_open.clone();
-                            crate::dialogs::run(
-                                cx,
-                                || rfd::FileDialog::new().pick_folder(),
-                                move |folder, _| st.set_workspace_root(folder),
-                            );
-                        })
-                        .child(icon(
-                            IconName::FolderPlus,
-                            px(13.0),
-                            argb_to_hsla(palette.on_surface_variant),
-                        ))
-                        .child("Open"),
+                    embossed_button(
+                        "harness-open-folder",
+                        "Open",
+                        Some(IconName::FolderPlus),
+                        EmbossedVariant::Neutral,
+                        palette,
+                        false,
+                    )
+                    .flex_shrink_0()
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(GestuRadius::SMALL))
+                    .text_size(px(12.0))
+                    .on_click(move |_, _, cx| {
+                        let st = st_open.clone();
+                        crate::dialogs::run(
+                            cx,
+                            || rfd::FileDialog::new().pick_folder(),
+                            move |folder, _| st.set_workspace_root(folder),
+                        );
+                    }),
                 ),
         )
         // Sandbox, plan mode and inspector collapse into the overflow menu.
@@ -1659,255 +1650,130 @@ fn render_top_bar(
                 })
                 // Sandbox switcher pill group
                 .when(!compact_topbar, |row| {
+                    let _ = line;
                     row.child(
-                        div()
+                        recessed_well(palette)
                             .flex()
                             .flex_row()
                             .items_center()
+                            .gap(px(2.0))
                             .p(px(2.0))
                             .rounded(px(GestuRadius::CONTROL))
-                            .border_1()
-                            .border_color(line)
-                            .bg(argb_to_hsla(palette.surface_container))
                             .children(HarnessSandboxMode::ALL.iter().copied().map(|mode| {
                                 let active = mode == sandbox;
                                 let is_desktop = mode.is_desktop_control();
                                 let st_m = state.clone();
-                                div()
-                                    .id(SharedString::from(format!("harness-sb-{mode:?}")))
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .px(px(9.0))
-                                    .py(px(4.0))
-                                    .rounded(px(GestuRadius::SMALL))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.5))
-                                    .when(active && is_desktop, |el| {
-                                        el.bg(argb_to_hsla(palette.primary_container))
-                                            .text_color(argb_to_hsla(palette.on_primary_container))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                    })
-                                    .when(active && !is_desktop, |el| {
-                                        el.bg(argb_to_hsla(palette.secondary_container))
-                                            .text_color(argb_to_hsla(
-                                                palette.on_secondary_container,
-                                            ))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                    })
-                                    .when(!active, |el| {
-                                        el.text_color(argb_to_hsla(palette.on_surface_variant))
-                                            .hover(|s| {
-                                                s.bg(argb_to_hsla(palette.surface_container_high))
-                                            })
-                                    })
-                                    .text_size(px(11.5))
-                                    .on_click(move |_, _, cx| {
-                                        st_m.set_sandbox_mode(mode);
-                                        cx.refresh_windows();
-                                    })
-                                    .when(is_desktop, |el| {
-                                        el.child(icon(
-                                            IconName::Monitor,
-                                            px(12.0),
-                                            argb_to_hsla(if active {
-                                                palette.on_primary_container
-                                            } else {
-                                                palette.on_surface_variant
-                                            }),
-                                        ))
-                                    })
-                                    .child(mode.label())
+                                embossed_chip(
+                                    SharedString::from(format!("harness-sb-{mode:?}")),
+                                    mode.label(),
+                                    is_desktop.then_some(IconName::Monitor),
+                                    active,
+                                    active && is_desktop,
+                                    palette,
+                                )
+                                .flex_shrink_0()
+                                .h(px(24.0))
+                                .px(px(9.0))
+                                .rounded(px(GestuRadius::SMALL))
+                                .text_size(px(11.5))
+                                .on_click(move |_, _, cx| {
+                                    st_m.set_sandbox_mode(mode);
+                                    cx.refresh_windows();
+                                })
                             })),
                     )
                     // Plan Mode toggle
                     .child(
-                        div()
-                            .id("harness-plan-toggle")
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(GestuRadius::SMALL))
-                            .border_1()
-                            .border_color(if plan_mode {
-                                argb_alpha(palette.secondary, 0.55)
-                            } else {
-                                line
-                            })
-                            .bg(if plan_mode {
-                                argb_to_hsla(palette.secondary_container)
-                            } else {
-                                argb_to_hsla(palette.surface_container)
-                            })
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(11.5))
-                            .font_weight(if plan_mode {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if plan_mode {
-                                argb_to_hsla(palette.on_secondary_container)
-                            } else {
-                                argb_to_hsla(palette.on_surface_variant)
-                            })
-                            .on_click(move |_, _, cx| {
-                                st_plan.toggle_plan_mode();
-                                cx.refresh_windows();
-                            })
-                            .child(icon(
-                                IconName::Compass,
-                                px(13.0),
-                                argb_to_hsla(if plan_mode {
-                                    palette.on_secondary_container
-                                } else {
-                                    palette.on_surface_variant
-                                }),
-                            ))
-                            .child(if plan_mode { "Plan: ON" } else { "Plan Mode" }),
+                        embossed_chip(
+                            "harness-plan-toggle",
+                            if plan_mode { "Plan: ON" } else { "Plan Mode" },
+                            Some(IconName::Compass),
+                            plan_mode,
+                            false,
+                            palette,
+                        )
+                        .flex_shrink_0()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .text_size(px(11.5))
+                        .on_click(move |_, _, cx| {
+                            st_plan.toggle_plan_mode();
+                            cx.refresh_windows();
+                        }),
                     )
                     // Follow toggle (S9e): preview jumps to each file the agent touches
                     .child(
-                        div()
-                            .id("harness-follow-toggle")
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(GestuRadius::SMALL))
-                            .border_1()
-                            .border_color(if follow_enabled {
-                                argb_alpha(palette.secondary, 0.55)
-                            } else {
-                                line
-                            })
-                            .bg(if follow_enabled {
-                                argb_to_hsla(palette.secondary_container)
-                            } else {
-                                argb_to_hsla(palette.surface_container)
-                            })
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(11.5))
-                            .font_weight(if follow_enabled {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if follow_enabled {
-                                argb_to_hsla(palette.on_secondary_container)
-                            } else {
-                                argb_to_hsla(palette.on_surface_variant)
-                            })
-                            .on_click(move |_, _, cx| {
-                                let next = !st_follow.follow_enabled();
-                                st_follow.set_follow_enabled(next);
-                                cx.refresh_windows();
-                            })
-                            .child(icon(
-                                IconName::Eye,
-                                px(13.0),
-                                argb_to_hsla(if follow_enabled {
-                                    palette.on_secondary_container
-                                } else {
-                                    palette.on_surface_variant
-                                }),
-                            ))
-                            .child(if follow_enabled {
+                        embossed_chip(
+                            "harness-follow-toggle",
+                            if follow_enabled {
                                 "Follow: ON"
                             } else {
                                 "Follow"
-                            }),
+                            },
+                            Some(IconName::Eye),
+                            follow_enabled,
+                            false,
+                            palette,
+                        )
+                        .flex_shrink_0()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .text_size(px(11.5))
+                        .on_click(move |_, _, cx| {
+                            let next = !st_follow.follow_enabled();
+                            st_follow.set_follow_enabled(next);
+                            cx.refresh_windows();
+                        }),
                     )
                     // Split toggle (S14): Agent + Files side by side in center pane
                     .child(
-                        div()
-                            .id("harness-split-toggle")
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(GestuRadius::SMALL))
-                            .border_1()
-                            .border_color(if split_on {
-                                argb_alpha(palette.secondary, 0.55)
-                            } else {
-                                line
-                            })
-                            .bg(if split_on {
-                                argb_to_hsla(palette.secondary_container)
-                            } else {
-                                argb_to_hsla(palette.surface_container)
-                            })
-                            .text_size(px(11.5))
-                            .font_weight(if split_on {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if split_on {
-                                argb_to_hsla(palette.on_secondary_container)
-                            } else {
-                                argb_to_hsla(palette.on_surface_variant)
-                            })
-                            .on_click({
-                                let st_split = state.clone();
-                                move |_, _, cx| {
-                                    let next = !st_split.center_split();
-                                    st_split.set_center_split(next);
-                                    cx.refresh_windows();
-                                }
-                            })
-                            .child(if split_on { "Split: ON" } else { "Split" }),
+                        embossed_chip(
+                            "harness-split-toggle",
+                            if split_on { "Split: ON" } else { "Split" },
+                            None,
+                            split_on,
+                            false,
+                            palette,
+                        )
+                        .flex_shrink_0()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .text_size(px(11.5))
+                        .on_click({
+                            let st_split = state.clone();
+                            move |_, _, cx| {
+                                let next = !st_split.center_split();
+                                st_split.set_center_split(next);
+                                cx.refresh_windows();
+                            }
+                        }),
                     )
                     // Inspector toggle
                     .child(
-                        div()
-                            .id("harness-inspector-toggle")
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(GestuRadius::SMALL))
-                            .border_1()
-                            .border_color(line)
-                            .bg(if inspector_open {
-                                argb_to_hsla(palette.surface_container_high)
+                        embossed_chip(
+                            "harness-inspector-toggle",
+                            "Inspector",
+                            Some(if inspector_open {
+                                IconName::PanelRightClose
                             } else {
-                                argb_to_hsla(palette.surface_container)
-                            })
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(11.5))
-                            .text_color(argb_to_hsla(palette.on_background))
-                            .on_click(move |_, _, cx| {
-                                st_insp.toggle_inspector();
-                                cx.refresh_windows();
-                            })
-                            .child(icon(
-                                if inspector_open {
-                                    IconName::PanelRightClose
-                                } else {
-                                    IconName::PanelRightOpen
-                                },
-                                px(13.5),
-                                argb_to_hsla(palette.on_surface_variant),
-                            ))
-                            .child("Inspector"),
+                                IconName::PanelRightOpen
+                            }),
+                            inspector_open,
+                            false,
+                            palette,
+                        )
+                        .flex_shrink_0()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .text_size(px(11.5))
+                        .on_click(move |_, _, cx| {
+                            st_insp.toggle_inspector();
+                            cx.refresh_windows();
+                        }),
                     )
                 }),
         )
@@ -1968,49 +1834,37 @@ fn render_left_explorer_pane(
                         .gap(px(4.0))
                         .when(can_go_up, |el| {
                             el.child(
-                                div()
-                                    .id("harness-dir-up")
-                                    .cursor_pointer()
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .rounded(px(GestuRadius::SNUG))
-                                    .bg(argb_to_hsla(palette.surface_container))
-                                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(move |_, _, cx| {
-                                        st_up.navigate_up();
-                                        cx.refresh_windows();
-                                    })
-                                    .child(icon(
-                                        IconName::ArrowUp,
-                                        px(12.5),
-                                        argb_to_hsla(palette.on_surface_variant),
-                                    )),
+                                embossed_icon_button(
+                                    "harness-dir-up",
+                                    IconName::ArrowUp,
+                                    24.0,
+                                    12.5,
+                                    EmbossedVariant::Neutral,
+                                    false,
+                                    palette,
+                                )
+                                .rounded(px(GestuRadius::SNUG))
+                                .on_click(move |_, _, cx| {
+                                    st_up.navigate_up();
+                                    cx.refresh_windows();
+                                }),
                             )
                         })
                         .child(
-                            div()
-                                .id("harness-dir-refresh")
-                                .cursor_pointer()
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .rounded(px(GestuRadius::SNUG))
-                                .bg(argb_to_hsla(palette.surface_container))
-                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(move |_, _, cx| {
-                                    st_ref.reload_workspace_metadata();
-                                    cx.refresh_windows();
-                                })
-                                .child(icon(
-                                    IconName::RefreshCw,
-                                    px(12.5),
-                                    argb_to_hsla(palette.on_surface_variant),
-                                )),
+                            embossed_icon_button(
+                                "harness-dir-refresh",
+                                IconName::RefreshCw,
+                                24.0,
+                                12.5,
+                                EmbossedVariant::Neutral,
+                                false,
+                                palette,
+                            )
+                            .rounded(px(GestuRadius::SNUG))
+                            .on_click(move |_, _, cx| {
+                                st_ref.reload_workspace_metadata();
+                                cx.refresh_windows();
+                            }),
                         ),
                 ),
         )
@@ -2482,21 +2336,18 @@ fn render_agent_tab(
         // Live Desktop Control / Agent Take Over Banner
         .when(show_control_strip, |el| {
             el.child(
-                div()
+                div().w_full().px(px(12.0)).pt(px(8.0)).child(
+                    callout_shell(
+                        if is_running {
+                            CalloutTone::Error
+                        } else {
+                            CalloutTone::Accent
+                        },
+                        palette,
+                    )
                     .w_full()
-                    .px(px(14.0))
+                    .px(px(12.0))
                     .py(px(8.0))
-                    .border_b_1()
-                    .border_color(if is_running {
-                        argb_alpha(palette.error, 0.45)
-                    } else {
-                        argb_alpha(palette.primary, 0.32)
-                    })
-                    .bg(if is_running {
-                        argb_alpha(palette.error_container, 0.42)
-                    } else {
-                        argb_alpha(palette.primary_container, 0.34)
-                    })
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2548,134 +2399,126 @@ fn render_agent_tab(
                     )
                     .when(is_running, |row| {
                         row.child(
-                            div()
-                                .id("harness-take-over")
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .px(px(11.0))
-                                .py(px(5.0))
-                                .rounded(px(GestuRadius::PILL))
-                                .border_1()
-                                .border_color(argb_alpha(palette.error, 0.65))
-                                .bg(argb_to_hsla(palette.error))
-                                .hover(|s| s.opacity(0.92))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.on_error))
-                                .on_click(move |_, _, cx| {
-                                    st_takeover_bar.request_take_over();
-                                    cx.refresh_windows();
-                                })
-                                .child(icon(
-                                    IconName::CircleStop,
-                                    px(13.0),
-                                    argb_to_hsla(palette.on_error),
-                                ))
-                                .child("Take Over / Pause (Esc ×2 · Ctrl+Alt+Backspace)"),
+                            embossed_button(
+                                "harness-take-over",
+                                "Take Over / Pause (Esc ×2 · Ctrl+Alt+Backspace)",
+                                Some(IconName::CircleStop),
+                                EmbossedVariant::Danger,
+                                palette,
+                                false,
+                            )
+                            .flex_shrink_0()
+                            .h(px(28.0))
+                            .px(px(12.0))
+                            .rounded(px(GestuRadius::PILL))
+                            .text_size(px(11.5))
+                            .on_click(move |_, _, cx| {
+                                st_takeover_bar.request_take_over();
+                                cx.refresh_windows();
+                            }),
                         )
                     }),
+                ),
             )
         })
         // Active Goal Banner
         .when(!goal.goal.is_empty(), |el| {
             el.child(
-                div()
-                    .w_full()
-                    .px(px(14.0))
-                    .py(px(9.0))
-                    .border_b_1()
-                    .border_color(line)
-                    .bg(argb_alpha(palette.primary_container, 0.45))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(icon(
-                                IconName::Flame,
-                                px(14.0),
-                                argb_to_hsla(palette.primary),
-                            ))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(argb_to_hsla(palette.primary))
-                                    .child(if goal_paused { "GOAL (PAUSED)" } else { "GOAL" }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .text_color(argb_to_hsla(palette.on_background))
-                                    .child(goal.goal.clone()),
-                            )
-                            .when(total > 0, |e| {
-                                e.child(
+                div().w_full().px(px(12.0)).pt(px(8.0)).child(
+                    callout_shell(CalloutTone::Accent, palette)
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(icon(
+                                    IconName::Flame,
+                                    px(14.0),
+                                    argb_to_hsla(palette.primary),
+                                ))
+                                .child(
                                     div()
                                         .flex_shrink_0()
-                                        .font_family("JetBrains Mono")
-                                        .text_size(px(11.0))
-                                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                                        .child(format!("{done}/{total}")),
+                                        .whitespace_nowrap()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(argb_to_hsla(palette.primary))
+                                        .child(if goal_paused { "GOAL (PAUSED)" } else { "GOAL" }),
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id("harness-goal-pause")
-                                    .cursor_pointer()
-                                    .whitespace_nowrap()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .text_color(argb_to_hsla(palette.on_background))
+                                        .child(goal.goal.clone()),
+                                )
+                                .when(total > 0, |e| {
+                                    e.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family("JetBrains Mono")
+                                            .text_size(px(11.0))
+                                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                                            .child(format!("{done}/{total}")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.0))
+                                .child(
+                                    embossed_button(
+                                        "harness-goal-pause",
+                                        if goal_paused { "Resume" } else { "Pause" },
+                                        None,
+                                        EmbossedVariant::Neutral,
+                                        palette,
+                                        false,
+                                    )
+                                    .h(px(26.0))
                                     .px(px(9.0))
-                                    .py(px(4.0))
                                     .rounded(px(GestuRadius::SNUG))
-                                    .bg(argb_to_hsla(palette.surface_container))
                                     .text_size(px(11.5))
                                     .on_click(move |_, _, cx| {
                                         st_pause.toggle_goal_paused();
                                         cx.refresh_windows();
-                                    })
-                                    .child(if goal_paused { "Resume" } else { "Pause" }),
-                            )
-                            .child(
-                                div()
-                                    .id("harness-goal-clear")
-                                    .cursor_pointer()
-                                    .whitespace_nowrap()
+                                    }),
+                                )
+                                .child(
+                                    embossed_button(
+                                        "harness-goal-clear",
+                                        "Clear",
+                                        None,
+                                        EmbossedVariant::Neutral,
+                                        palette,
+                                        false,
+                                    )
+                                    .h(px(26.0))
                                     .px(px(9.0))
-                                    .py(px(4.0))
                                     .rounded(px(GestuRadius::SNUG))
-                                    .bg(argb_to_hsla(palette.surface_container))
                                     .text_size(px(11.5))
                                     .on_click(move |_, _, cx| {
                                         st_clear_goal.clear_goal();
                                         cx.refresh_windows();
-                                    })
-                                    .child("Clear"),
-                            ),
-                    ),
+                                    }),
+                                ),
+                        ),
+                ),
             )
         })
         // Fresh-workspace centered starter studio OR active transcript
@@ -2891,46 +2734,40 @@ fn render_agent_tab(
                             let pi_chip = prompt_input.clone();
                             let st_chip = state.clone();
                             let cmd_text = (*insert).to_string();
-                            div()
-                                .id(SharedString::from(format!("harness-chip-{i}")))
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .rounded(px(GestuRadius::PILL))
-                                .border_1()
-                                .border_color(line)
-                                .bg(argb_to_hsla(palette.surface_container))
-                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                .text_size(px(11.5))
-                                .font_family("JetBrains Mono")
-                                .text_color(argb_to_hsla(palette.on_surface_variant))
-                                .on_click(move |_, window, cx| {
-                                    if cmd_text.ends_with(' ') {
-                                        pi_chip.update(cx, |st, cx_in| {
-                                            st.set_value(cmd_text.clone(), window, cx_in);
-                                        });
-                                    } else {
-                                        st_chip.submit_agent_input(&cmd_text);
-                                    }
-                                    cx.refresh_windows();
-                                })
-                                .child(*label)
+                            embossed_chip(
+                                SharedString::from(format!("harness-chip-{i}")),
+                                *label,
+                                None,
+                                false,
+                                false,
+                                palette,
+                            )
+                            .flex_shrink_0()
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded(px(GestuRadius::PILL))
+                            .font_family("JetBrains Mono")
+                            .text_size(px(11.5))
+                            .on_click(move |_, window, cx| {
+                                if cmd_text.ends_with(' ') {
+                                    pi_chip.update(cx, |st, cx_in| {
+                                        st.set_value(cmd_text.clone(), window, cx_in);
+                                    });
+                                } else {
+                                    st_chip.submit_agent_input(&cmd_text);
+                                }
+                                cx.refresh_windows();
+                            })
                         })),
                 )
                 .child(
-                    div()
+                    recessed_well(palette)
                         .w_full()
                         .p(px(10.0))
                         .rounded(px(GestuRadius::CARD))
-                        .border_1()
-                        .border_color(if prompt_has_text {
-                            argb_alpha(palette.primary, 0.38)
-                        } else {
-                            argb_to_hsla(palette.outline_variant)
+                        .when(prompt_has_text, |d| {
+                            d.border_color(argb_alpha(palette.primary, 0.45))
                         })
-                        .bg(argb_to_hsla(palette.surface_container_high))
                         .flex()
                         .flex_row()
                         .items_end()
@@ -2947,80 +2784,46 @@ fn render_agent_tab(
                         )
                         .when(is_running, |row| {
                             row.child(
-                                div()
-                                    .id("harness-composer-take-over")
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .px(px(12.0))
-                                    .py(px(7.0))
-                                    .rounded(px(GestuRadius::PILL))
-                                    .bg(argb_to_hsla(palette.error))
-                                    .hover(|s| s.opacity(0.92))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(argb_to_hsla(palette.on_error))
-                                    .on_click(move |_, _, cx| {
-                                        st_takeover_composer.request_take_over();
-                                        cx.refresh_windows();
-                                    })
-                                    .child(icon(
-                                        IconName::CircleStop,
-                                        px(13.0),
-                                        argb_to_hsla(palette.on_error),
-                                    ))
-                                    .child("Take Over"),
+                                embossed_button(
+                                    "harness-composer-take-over",
+                                    "Take Over",
+                                    Some(IconName::CircleStop),
+                                    EmbossedVariant::Danger,
+                                    palette,
+                                    false,
+                                )
+                                .flex_shrink_0()
+                                .h(px(32.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .on_click(move |_, _, cx| {
+                                    st_takeover_composer.request_take_over();
+                                    cx.refresh_windows();
+                                }),
                             )
                         })
                         .child(
-                            div()
-                                .id("harness-agent-send")
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .px(px(14.0))
-                                .py(px(7.0))
-                                .rounded(px(GestuRadius::PILL))
-                                .bg(if prompt_has_text {
-                                    argb_to_hsla(palette.primary)
-                                } else {
-                                    argb_to_hsla(palette.surface_container)
-                                })
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if prompt_has_text {
-                                    argb_to_hsla(palette.on_primary)
-                                } else {
-                                    argb_to_hsla(palette.on_surface_variant)
-                                })
-                                .on_click(move |_, window, cx| {
-                                    let text = pi_read.read(cx).value().to_string();
-                                    if text.trim().is_empty() {
-                                        return;
-                                    }
-                                    pi_clear.update(cx, |st, cx_in| {
-                                        st.set_value("", window, cx_in);
-                                    });
-                                    st_send.submit_agent_input(&text);
-                                    cx.refresh_windows();
-                                })
-                                .child(icon(
-                                    IconName::ArrowUp,
-                                    px(13.5),
-                                    if prompt_has_text {
-                                        argb_to_hsla(palette.on_primary)
-                                    } else {
-                                        argb_to_hsla(palette.on_surface_variant)
-                                    },
-                                ))
-                                .child("Send"),
+                            embossed_button(
+                                "harness-agent-send",
+                                "Send",
+                                Some(IconName::ArrowUp),
+                                EmbossedVariant::Primary,
+                                palette,
+                                !prompt_has_text,
+                            )
+                            .flex_shrink_0()
+                            .h(px(32.0))
+                            .rounded(px(GestuRadius::PILL))
+                            .on_click(move |_, window, cx| {
+                                let text = pi_read.read(cx).value().to_string();
+                                if text.trim().is_empty() {
+                                    return;
+                                }
+                                pi_clear.update(cx, |st, cx_in| {
+                                    st.set_value("", window, cx_in);
+                                });
+                                st_send.submit_agent_input(&text);
+                                cx.refresh_windows();
+                            }),
                         ),
                 ),
         )
@@ -3034,13 +2837,18 @@ fn harness_starter_card(
     palette: &GestuPalette,
     on_click: impl Fn(&mut gpui_kit::Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let pal = *palette;
     card_plate(palette)
         .id(id)
         .cursor_pointer()
         .flex_1()
         .min_w(px(176.0))
         .p(px(14.0))
-        .hover(|s| s.border_color(argb_alpha(palette.primary, 0.45)))
+        .hover(move |s| {
+            style_embossed_hover(s, EmbossedVariant::Neutral, &pal)
+                .border_color(argb_alpha(pal.primary, 0.50))
+        })
+        .active(move |s| style_embossed_active(s, EmbossedVariant::Neutral, &pal))
         .flex()
         .flex_col()
         .items_start()
@@ -3161,21 +2969,22 @@ fn render_powershell_tab(
                                 .child(format!("Sandbox: {}", sandbox.label())),
                         )
                         .child(
-                            div()
-                                .id("harness-term-clear")
-                                .cursor_pointer()
-                                .whitespace_nowrap()
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .rounded(px(GestuRadius::SNUG))
-                                .bg(argb_to_hsla(palette.surface_container))
-                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                .text_size(px(11.5))
-                                .on_click(move |_, _, cx| {
-                                    st_clear.clear_terminal();
-                                    cx.refresh_windows();
-                                })
-                                .child("Clear"),
+                            embossed_button(
+                                "harness-term-clear",
+                                "Clear",
+                                None,
+                                EmbossedVariant::Neutral,
+                                palette,
+                                false,
+                            )
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded(px(GestuRadius::SNUG))
+                            .text_size(px(11.5))
+                            .on_click(move |_, _, cx| {
+                                st_clear.clear_terminal();
+                                cx.refresh_windows();
+                            }),
                         ),
                 ),
         )
@@ -3226,62 +3035,36 @@ fn render_powershell_tab(
                         .child("PS>"),
                 )
                 .child(
-                    div()
+                    recessed_well(palette)
                         .flex_1()
                         .min_w_0()
                         .px(px(10.0))
                         .py(px(6.0))
-                        .rounded(px(GestuRadius::CONTROL))
-                        .border_1()
-                        .border_color(line)
-                        .bg(argb_to_hsla(palette.surface_container))
                         .child(Input::new(terminal_input).appearance(false).bordered(false)),
                 )
                 .child(
-                    div()
-                        .id("harness-term-run")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(14.0))
-                        .py(px(6.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(if term_has_text {
-                            argb_to_hsla(palette.primary)
-                        } else {
-                            argb_to_hsla(palette.surface_container_high)
-                        })
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if term_has_text {
-                            argb_to_hsla(palette.on_primary)
-                        } else {
-                            argb_to_hsla(palette.on_surface_variant)
-                        })
-                        .on_click(move |_, window, cx| {
-                            let cmd = ti_read.read(cx).value().to_string();
-                            if cmd.trim().is_empty() {
-                                return;
-                            }
-                            ti_clear.update(cx, |st, cx_in| {
-                                st.set_value("", window, cx_in);
-                            });
-                            st_run.run_powershell_command(cmd);
-                            cx.refresh_windows();
-                        })
-                        .child(icon(
-                            IconName::Play,
-                            px(12.0),
-                            if term_has_text {
-                                argb_to_hsla(palette.on_primary)
-                            } else {
-                                argb_to_hsla(palette.on_surface_variant)
-                            },
-                        ))
-                        .child("Run"),
+                    embossed_button(
+                        "harness-term-run",
+                        "Run",
+                        Some(IconName::Play),
+                        EmbossedVariant::Primary,
+                        palette,
+                        !term_has_text,
+                    )
+                    .flex_shrink_0()
+                    .h(px(30.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .on_click(move |_, window, cx| {
+                        let cmd = ti_read.read(cx).value().to_string();
+                        if cmd.trim().is_empty() {
+                            return;
+                        }
+                        ti_clear.update(cx, |st, cx_in| {
+                            st.set_value("", window, cx_in);
+                        });
+                        st_run.run_powershell_command(cmd);
+                        cx.refresh_windows();
+                    }),
                 ),
         )
 }
@@ -3419,93 +3202,93 @@ fn render_file_preview_tab(
                         .flex_row()
                         .gap(px(6.0))
                         .child(
-                            div()
-                                .id("harness-preview-save")
-                                .when(can_save, |el| {
-                                    el.cursor_pointer()
-                                        .bg(argb_to_hsla(palette.primary))
-                                        .hover(|s| s.bg(argb_to_hsla(palette.primary)))
-                                })
-                                .when(!can_save, |el| {
-                                    el.bg(argb_to_hsla(palette.surface_container))
-                                })
-                                .whitespace_nowrap()
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .rounded(px(GestuRadius::SNUG))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(if can_save {
-                                    palette.on_primary
-                                } else {
-                                    palette.on_surface_variant
-                                }))
-                                .on_click(move |_, window, cx| {
-                                    if !can_save {
-                                        return;
-                                    }
-                                    let edited = pe_save.read(cx).value().to_string();
-                                    on_save_preview(save_path.clone(), edited, window, cx);
-                                    cx.refresh_windows();
-                                })
-                                .child("Save"),
+                            embossed_button(
+                                "harness-preview-save",
+                                "Save",
+                                Some(IconName::Save),
+                                EmbossedVariant::Primary,
+                                palette,
+                                !can_save,
+                            )
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded(px(GestuRadius::SNUG))
+                            .text_size(px(11.5))
+                            .on_click(move |_, window, cx| {
+                                if !can_save {
+                                    return;
+                                }
+                                let edited = pe_save.read(cx).value().to_string();
+                                on_save_preview(save_path.clone(), edited, window, cx);
+                                cx.refresh_windows();
+                            }),
                         )
-                        .child(
-                            div()
-                                .id("harness-copy-path")
-                                .cursor_pointer()
-                                .whitespace_nowrap()
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .rounded(px(GestuRadius::SNUG))
-                                .bg(argb_to_hsla(palette.surface_container))
-                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(11.5))
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_path.clone(),
-                                    ));
-                                })
-                                .child(icon(
-                                    IconName::Copy,
-                                    px(12.0),
-                                    argb_to_hsla(palette.on_surface_variant),
-                                ))
-                                .when(width >= 275., |el| el.child("Copy Path")),
-                        )
-                        .child(
-                            div()
-                                .id("harness-preview-reveal")
-                                .cursor_pointer()
-                                .whitespace_nowrap()
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .rounded(px(GestuRadius::SNUG))
-                                .bg(argb_to_hsla(palette.surface_container))
-                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(11.5))
-                                .on_click(move |_, _, _| {
-                                    reveal_in_explorer(&reveal_path);
-                                })
-                                .child(icon(
-                                    IconName::ExternalLink,
-                                    px(12.0),
-                                    argb_to_hsla(palette.on_surface_variant),
-                                ))
-                                .when(width >= 275., |el| el.child("Reveal")),
-                        ),
+                        .child(if width >= 275. {
+                            embossed_button(
+                                "harness-copy-path",
+                                "Copy Path",
+                                Some(IconName::Copy),
+                                EmbossedVariant::Neutral,
+                                palette,
+                                false,
+                            )
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded(px(GestuRadius::SNUG))
+                            .text_size(px(11.5))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                            })
+                            .into_any_element()
+                        } else {
+                            embossed_icon_button(
+                                "harness-copy-path",
+                                IconName::Copy,
+                                26.0,
+                                12.0,
+                                EmbossedVariant::Neutral,
+                                false,
+                                palette,
+                            )
+                            .rounded(px(GestuRadius::SNUG))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                            })
+                            .into_any_element()
+                        })
+                        .child(if width >= 275. {
+                            embossed_button(
+                                "harness-preview-reveal",
+                                "Reveal",
+                                Some(IconName::ExternalLink),
+                                EmbossedVariant::Neutral,
+                                palette,
+                                false,
+                            )
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded(px(GestuRadius::SNUG))
+                            .text_size(px(11.5))
+                            .on_click(move |_, _, _| {
+                                reveal_in_explorer(&reveal_path);
+                            })
+                            .into_any_element()
+                        } else {
+                            embossed_icon_button(
+                                "harness-preview-reveal",
+                                IconName::ExternalLink,
+                                26.0,
+                                12.0,
+                                EmbossedVariant::Neutral,
+                                false,
+                                palette,
+                            )
+                            .rounded(px(GestuRadius::SNUG))
+                            .on_click(move |_, _, _| {
+                                reveal_in_explorer(&reveal_path);
+                            })
+                            .into_any_element()
+                        }),
                 ),
         )
         // S16-editor: the preview pane is now the editor (prefilled by
@@ -3596,127 +3379,117 @@ fn render_right_inspector_pane(
                 palette.primary
             };
             col.child(
-                div()
-                    .w_full()
-                    .p(px(12.0))
-                    .rounded(px(GestuRadius::CARD))
-                    .border_1()
-                    .border_color(argb_alpha(status_color, 0.45))
-                    .bg(argb_to_hsla(palette.surface_container))
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(icon(
-                                        IconName::Monitor,
-                                        px(13.5),
-                                        argb_to_hsla(palette.primary),
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                                            .child("DESKTOP CONTROL"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(GestuRadius::SNUG))
-                                    .bg(argb_alpha(status_color, 0.16))
-                                    .font_family("JetBrains Mono")
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(argb_to_hsla(status_color))
-                                    .child(status_text),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(argb_to_hsla(palette.on_background))
-                            .truncate()
-                            .child(format!(
-                                "Window: {}",
-                                trace
-                                    .target_window
-                                    .as_deref()
-                                    .unwrap_or("Foreground window")
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_family("JetBrains Mono")
-                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                            .truncate()
-                            .child(format!(
-                                "Last: {}",
-                                trace.last_action.as_deref().unwrap_or("Idle")
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_family("JetBrains Mono")
-                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                            .child(format!("Completed steps: {}", trace.completed_steps)),
-                    )
-                    .when(is_running, |card| {
-                        card.child(
+                callout_shell(
+                    if is_running {
+                        CalloutTone::Error
+                    } else if trace.paused_by_user {
+                        CalloutTone::Warning
+                    } else {
+                        CalloutTone::Accent
+                    },
+                    palette,
+                )
+                .w_full()
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .child(
                             div()
-                                .id("harness-insp-take-over")
-                                .cursor_pointer()
-                                .w_full()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(GestuRadius::SMALL))
-                                .bg(argb_to_hsla(palette.error))
-                                .hover(|s| s.opacity(0.92))
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .justify_center()
                                 .gap(px(6.0))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.on_error))
-                                .on_click(move |_, _, cx| {
-                                    st_takeover_insp.request_take_over();
-                                    cx.refresh_windows();
-                                })
                                 .child(icon(
-                                    IconName::CircleStop,
-                                    px(12.5),
-                                    argb_to_hsla(palette.on_error),
+                                    IconName::Monitor,
+                                    px(13.5),
+                                    argb_to_hsla(palette.primary),
                                 ))
-                                .child("Take Over / Pause (Esc ×2)"),
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                                        .child("DESKTOP CONTROL"),
+                                ),
                         )
-                    }),
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(GestuRadius::SNUG))
+                                .bg(argb_alpha(status_color, 0.16))
+                                .font_family("JetBrains Mono")
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(argb_to_hsla(status_color))
+                                .child(status_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(argb_to_hsla(palette.on_background))
+                        .truncate()
+                        .child(format!(
+                            "Window: {}",
+                            trace
+                                .target_window
+                                .as_deref()
+                                .unwrap_or("Foreground window")
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_family("JetBrains Mono")
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .truncate()
+                        .child(format!(
+                            "Last: {}",
+                            trace.last_action.as_deref().unwrap_or("Idle")
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_family("JetBrains Mono")
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .child(format!("Completed steps: {}", trace.completed_steps)),
+                )
+                .when(is_running, |card| {
+                    card.child(
+                        embossed_button(
+                            "harness-insp-take-over",
+                            "Take Over / Pause (Esc ×2)",
+                            Some(IconName::CircleStop),
+                            EmbossedVariant::Danger,
+                            palette,
+                            false,
+                        )
+                        .w_full()
+                        .h(px(28.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .text_size(px(11.5))
+                        .on_click(move |_, _, cx| {
+                            st_takeover_insp.request_take_over();
+                            cx.refresh_windows();
+                        }),
+                    )
+                }),
             )
         })
-        // Goal & Todo Checklist (16px card radius)
+        // Goal & Todo Checklist (16px card_plate)
         .child(
-            div()
+            card_plate(palette)
                 .w_full()
                 .p(px(12.0))
-                .rounded(px(GestuRadius::CARD))
-                .border_1()
-                .border_color(argb_to_hsla(palette.outline_variant))
-                .bg(argb_to_hsla(palette.surface_container))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -3801,15 +3574,11 @@ fn render_right_inspector_pane(
                         )
                 })),
         )
-        // Background Jobs (16px card radius)
+        // Background Jobs (16px card_plate)
         .child(
-            div()
+            card_plate(palette)
                 .w_full()
                 .p(px(12.0))
-                .rounded(px(GestuRadius::CARD))
-                .border_1()
-                .border_color(argb_to_hsla(palette.outline_variant))
-                .bg(argb_to_hsla(palette.surface_container))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -3854,13 +3623,9 @@ fn render_right_inspector_pane(
                     } else {
                         format!("Exit {}", job.exit_code.unwrap_or(-1))
                     };
-                    div()
+                    recessed_well(palette)
                         .w_full()
                         .p(px(9.0))
-                        .rounded(px(GestuRadius::CONTROL))
-                        .border_1()
-                        .border_color(line)
-                        .bg(argb_to_hsla(palette.surface_container_lowest))
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
@@ -3879,20 +3644,22 @@ fn render_right_inspector_pane(
                                 )
                                 .when(job.running, |el| {
                                     el.child(
-                                        div()
-                                            .id(SharedString::from(format!("harness-kill-{jid}")))
-                                            .cursor_pointer()
-                                            .px(px(7.0))
-                                            .py(px(2.0))
-                                            .rounded(px(GestuRadius::SNUG))
-                                            .bg(argb_to_hsla(palette.error_container))
-                                            .text_size(px(10.5))
-                                            .text_color(argb_to_hsla(palette.on_error_container))
-                                            .on_click(move |_, _, cx| {
-                                                let _ = jobs_kill.kill(&jid);
-                                                cx.refresh_windows();
-                                            })
-                                            .child("Kill"),
+                                        embossed_button(
+                                            SharedString::from(format!("harness-kill-{jid}")),
+                                            "Kill",
+                                            None,
+                                            EmbossedVariant::Danger,
+                                            palette,
+                                            false,
+                                        )
+                                        .h(px(22.0))
+                                        .px(px(8.0))
+                                        .rounded(px(GestuRadius::SNUG))
+                                        .text_size(px(10.5))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = jobs_kill.kill(&jid);
+                                            cx.refresh_windows();
+                                        }),
                                     )
                                 }),
                         )
@@ -3916,15 +3683,11 @@ fn render_right_inspector_pane(
                         })
                 })),
         )
-        // Observed / Modified Files (16px card radius)
+        // Observed / Modified Files (16px card_plate)
         .child(
-            div()
+            card_plate(palette)
                 .w_full()
                 .p(px(12.0))
-                .rounded(px(GestuRadius::CARD))
-                .border_1()
-                .border_color(argb_to_hsla(palette.outline_variant))
-                .bg(argb_to_hsla(palette.surface_container))
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
