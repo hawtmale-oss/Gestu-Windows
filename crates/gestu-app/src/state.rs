@@ -1881,7 +1881,10 @@ impl AppController {
         );
 
         let settings = AppSettings::new(store);
-        let memory_store = Arc::new(MemoryStore::new(settings.clone()));
+        let memory_store = Arc::new(MemoryStore::with_db(
+            settings.clone(),
+            conversations_db.clone(),
+        ));
         let task_store = Arc::new(TaskStore::new(settings.clone()));
         let commitment_store = Arc::new(CommitmentStore::new(settings.clone()));
         let run_ledger = Arc::new(RunLedgerStore::new(settings.clone()));
@@ -1958,6 +1961,36 @@ impl AppController {
             McpServerManager::new(settings.clone())
                 .with_optional_attach_child_pid(attach_job.clone()),
         );
+        gestu_tools::mcp::manager::set_global_mcp_manager(mcp_manager.clone());
+        {
+            let hook_ws = workspace_dir.clone();
+            let hook_data = data_dir.clone();
+            let hook_settings = settings.clone();
+            let perm_hook: gestu_tools::gates::PermissionHookFn =
+                Arc::new(move |_event, title, target| {
+                    let ws = hook_ws.clone();
+                    let data = hook_data.clone();
+                    let privacy = hook_settings.total_privacy_mode();
+                    let title = title.to_string();
+                    let target = target.to_string();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _ = gestu_tools::hooks::run_hooks_layered(
+                                &ws,
+                                Some(&data),
+                                true,
+                                privacy,
+                                gestu_tools::hooks::HookEvent::PermissionRequest,
+                                &title,
+                                &serde_json::json!({ "title": title, "target": target }),
+                            )
+                            .await;
+                        });
+                    }
+                });
+            gates.action.set_permission_hook(Arc::clone(&perm_hook));
+            gates.root.set_permission_hook(perm_hook);
+        }
         let provisioner = ProKeyProvisioner::new(http_client.clone());
         let free_cloud = Arc::new(FreeManagedCloudManager::new(
             settings.clone(),
@@ -2007,19 +2040,68 @@ impl AppController {
             .map(|f| PathBuf::from(f.path))
             .find(|p| p.is_dir())
             .unwrap_or_else(|| workspace_dir.clone());
-        let harness = HarnessWorkspaceState::new(harness_root, runtime.handle().clone());
+        let harness = HarnessWorkspaceState::new_deferred(harness_root, runtime.handle().clone());
         harness.set_attach_child_pid(attach_job);
-        harness.set_skills_context(settings.clone(), data_dir.clone());
-        // S50: sandbox mode persists across launches (new installs start
-        // Read-Only via the settings default).
+        harness.set_skills_context_deferred(settings.clone(), data_dir.clone());
+        // S50 + Full Access unification: sandbox mode persists across launches and stays
+        // 1:1 synchronized with the global Full Access / Turbo setting so switching Harness
+        // to Full Access enables Full Access globally (and vice versa).
         {
             let persist_settings = settings.clone();
-            harness.set_sandbox_mode_change_callback(Arc::new(move |mode| {
-                persist_settings.set_harness_sandbox_mode_id(mode.id());
-            }));
-            harness.set_sandbox_mode(crate::ui::harness::HarnessSandboxMode::from_id(Some(
+            let ui_tx_sb = ui_tx.clone();
+            let harness_cb = harness.clone();
+            let saved_mode = crate::ui::harness::HarnessSandboxMode::from_id(Some(
                 &settings.harness_sandbox_mode_id(),
-            )));
+            ));
+            let pro_locked = gestu_llm::pro::is_feature_locked_now(
+                gestu_llm::pro::ProFeature::FullAccessMode,
+                &settings,
+            );
+            let initial_mode = if !pro_locked
+                && (settings.is_full_access_mode()
+                    || saved_mode == crate::ui::harness::HarnessSandboxMode::FullAccess)
+            {
+                settings.set_full_access_mode(true);
+                settings.set_safety_preset(SafetyPreset::FullAccess);
+                settings.set_harness_sandbox_mode(crate::ui::harness::HarnessSandboxMode::FullAccess);
+                crate::ui::harness::HarnessSandboxMode::FullAccess
+            } else if saved_mode == crate::ui::harness::HarnessSandboxMode::FullAccess {
+                settings.set_harness_sandbox_mode(
+                    crate::ui::harness::HarnessSandboxMode::WorkspaceWrite,
+                );
+                crate::ui::harness::HarnessSandboxMode::WorkspaceWrite
+            } else {
+                saved_mode
+            };
+            harness.set_sandbox_mode_silent(initial_mode);
+            harness.set_sandbox_mode_change_callback(Arc::new(move |mode| {
+                if mode == crate::ui::harness::HarnessSandboxMode::FullAccess {
+                    if gestu_llm::pro::is_feature_locked_now(
+                        gestu_llm::pro::ProFeature::FullAccessMode,
+                        &persist_settings,
+                    ) {
+                        harness_cb.set_sandbox_mode_silent(
+                            crate::ui::harness::HarnessSandboxMode::WorkspaceWrite,
+                        );
+                        let _ = ui_tx_sb.send(UiNotification::StatusMessage(
+                            gestu_llm::pro::ProFeature::FullAccessMode.locked_message(),
+                        ));
+                        return;
+                    }
+                    persist_settings.set_harness_sandbox_mode_id(mode.id());
+                    persist_settings.set_full_access_mode(true);
+                    persist_settings.set_safety_preset(SafetyPreset::FullAccess);
+                } else {
+                    persist_settings.set_harness_sandbox_mode_id(mode.id());
+                    if persist_settings.is_full_access_mode() {
+                        persist_settings.set_full_access_mode(false);
+                    }
+                    if persist_settings.safety_preset() == SafetyPreset::FullAccess {
+                        persist_settings.set_safety_preset(SafetyPreset::Standard);
+                    }
+                }
+                let _ = ui_tx_sb.send(UiNotification::Refresh);
+            }));
         }
         let ui_tx_harness = ui_tx.clone();
         harness.set_on_refresh(Arc::new(move || {
@@ -2220,10 +2302,20 @@ impl AppController {
             .set_todo_conversation_id(arc_ctrl.settings.current_conversation_id());
 
         // Wire depth-bounded `subagent` tool to real isolated ChatTurnEngine child turns,
-        // recover any crash-orphaned subagent records from previous runs, and refresh the UI
-        // automatically whenever a subagent transitions state.
-        gestu_tools::subagent::SubagentManager::global()
-            .recover_orphaned_on_startup(&arc_ctrl.data_dir);
+        // recover any crash-orphaned subagent records from previous runs off the UI thread,
+        // and refresh the UI automatically whenever a subagent transitions state.
+        {
+            let recover_dir = arc_ctrl.data_dir.clone();
+            let ui_tx_rec = arc_ctrl.ui_tx.clone();
+            arc_ctrl.runtime.spawn_blocking(move || {
+                let recovered = gestu_tools::subagent::SubagentManager::global()
+                    .recover_orphaned_on_startup(&recover_dir);
+                if recovered > 0 {
+                    let _ = ui_tx_rec.send(UiNotification::Refresh);
+                }
+            });
+        }
+        arc_ctrl.harness.reload_workspace_metadata_async();
         let ui_tx_sub = arc_ctrl.ui_tx.clone();
         gestu_tools::subagent::SubagentManager::global().set_on_change_callback(Arc::new(
             move || {
@@ -2329,7 +2421,12 @@ impl AppController {
             .ready
             .store(pack_ready, Ordering::Release);
         crate::voice::overlay::start(Arc::downgrade(&arc_ctrl), arc_ctrl.shutdown_tx.subscribe());
-        arc_ctrl.refresh_input_devices();
+        {
+            let audio_ctrl = arc_ctrl.clone();
+            arc_ctrl.runtime.spawn_blocking(move || {
+                audio_ctrl.refresh_input_devices();
+            });
+        }
         // Auto-arm local hotword standby at launch when enabled so "Hey Gestu" / "Hey Agent" /
         // "Hey G" / "One more thing" work automatically whenever Gestu is running.
         if pack_ready
@@ -3242,12 +3339,9 @@ impl AppController {
             .send(UiNotification::StatusMessage(feature.locked_message()));
     }
 
+    #[allow(dead_code)]
     pub fn disable_full_access(&self) {
-        self.settings.set_full_access_mode(false);
-        if self.settings.safety_preset() == SafetyPreset::FullAccess {
-            self.settings.set_safety_preset(SafetyPreset::Standard);
-        }
-        let _ = self.ui_tx.send(UiNotification::Refresh);
+        set_pm_turbo(self, false);
     }
 
     /// The turn runtime for `conversation_id`, created on first use.
@@ -3553,6 +3647,23 @@ impl AppController {
         self.runtime_for(HARNESS_RUNTIME_ID)
     }
 
+    /// Sends a direct follow-up prompt to an existing subagent from the right-side Agents panel.
+    pub fn send_subagent_followup(self: &Arc<Self>, agent_id: String, message: String) {
+        let trimmed = message.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(runner) = gestu_tools::subagent::global_subagent_runner() else {
+            return;
+        };
+        let data_dir = self.data_dir.clone();
+        self.runtime.spawn(async move {
+            let _ = gestu_tools::subagent::SubagentManager::global()
+                .send_message(runner, &agent_id, trimmed, None, None, false, data_dir, false)
+                .await;
+        });
+    }
+
     /// Immediately interrupt and cancel an in-flight Harness agent turn (including live desktop
     /// control leases).
     pub fn stop_harness_turn(&self) {
@@ -3637,30 +3748,46 @@ impl AppController {
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
+    fn spawn_workspace_checkpoint(self: &Arc<Self>, label: String) {
+        let ctrl = Arc::clone(self);
+        self.runtime.spawn_blocking(move || {
+            ctrl.capture_workspace_checkpoint(&label);
+        });
+    }
+
     fn capture_workspace_checkpoint(&self, label: &str) {
+        const MAX_CHECKPOINT_FILES: usize = 64;
+        const MAX_SINGLE_FILE_BYTES: u64 = 512 * 1024;
+        const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+        const MAX_CHECKPOINTS: usize = 5;
+
         let ws = self.harness.workspace_root();
         let Ok(repo) = gestu_tools::git::top_level(&ws) else {
             return;
         };
-        let porcelain = gestu_tools::git::status_porcelain(&repo).unwrap_or_default();
+        // Tracked-only porcelain status avoids multi-second scans across large monorepos
+        // containing thousands of untracked build artifacts.
+        let porcelain = gestu_tools::git::status_porcelain_tracked(&repo).unwrap_or_default();
+        if porcelain.len() > 256 {
+            return;
+        }
         let mut dirty_files: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
-        let mut untracked_before: std::collections::HashSet<PathBuf> =
+        let untracked_before: std::collections::HashSet<PathBuf> =
             std::collections::HashSet::new();
-        for line in porcelain {
+        let mut total_bytes: usize = 0;
+        for line in porcelain.into_iter().take(MAX_CHECKPOINT_FILES) {
             if line.len() < 4 {
                 continue;
             }
-            let code = &line[..2];
             let rel = line[3..].trim().trim_matches('"');
             let full = repo.join(rel);
-            if code == "??" {
-                untracked_before.insert(full.clone());
-            }
             if let Ok(meta) = std::fs::metadata(&full)
                 && meta.is_file()
-                && meta.len() <= 2 * 1024 * 1024
+                && meta.len() <= MAX_SINGLE_FILE_BYTES
+                && total_bytes.saturating_add(meta.len() as usize) <= MAX_TOTAL_BYTES
                 && let Ok(bytes) = std::fs::read(&full)
             {
+                total_bytes = total_bytes.saturating_add(bytes.len());
                 dirty_files.insert(full, Some(bytes));
             } else if !full.exists() {
                 dirty_files.insert(full, None);
@@ -3674,7 +3801,7 @@ impl AppController {
         };
         let mut stack = lock_recover(&self.turn_checkpoints);
         stack.push(cp);
-        if stack.len() > 20 {
+        while stack.len() > MAX_CHECKPOINTS {
             stack.remove(0);
         }
     }
@@ -4113,8 +4240,9 @@ impl AppController {
         // Expand `@path/to/file` or `@path/to/file:10-80` mentions against the active workspace.
         let ws_root = self.harness.workspace_root();
         let expanded_text = expand_at_mentions_in_prompt(&trimmed, &ws_root);
-        // Capture pre-turn git workspace checkpoint for `/rewind`.
-        self.capture_workspace_checkpoint(&trimmed);
+        // Capture pre-turn git workspace checkpoint for `/rewind` off the UI thread so large
+        // workspaces never stall frame rendering on Send.
+        self.spawn_workspace_checkpoint(trimmed.clone());
 
         if turn_rt.begin() {
             if !expanded_text.is_empty() {
@@ -4152,19 +4280,12 @@ impl AppController {
         };
 
         let next_idx = (history_snapshot.len() - 1) as i64;
-        if let Err(e) =
-            self.conversations_db
-                .upsert_message(&conv_id, next_idx, &user_msg.to_persisted())
-        {
-            self.report_db_error("save user message", &e);
-        }
-        if history_snapshot.len() == 1 && !trimmed.is_empty() {
-            let title: String = trimmed.chars().take(48).collect();
-            if let Err(e) = self.conversations_db.rename_conversation(&conv_id, &title) {
-                self.report_db_error("auto-rename conversation from first message", &e);
-            }
-            self.refresh_saved_conversation(&conv_id);
-        }
+        let auto_rename_title = if history_snapshot.len() == 1 && !trimmed.is_empty() {
+            Some(trimmed.chars().take(48).collect::<String>())
+        } else {
+            None
+        };
+        let user_persisted = user_msg.to_persisted();
 
         let evidence = (from_composer
             && user_msg.attachments.is_empty()
@@ -4172,7 +4293,14 @@ impl AppController {
             && expanded_text == trimmed
             && !trimmed.starts_with('/'))
         .then_some(trimmed);
-        self.spawn_turn_from_history(conv_id, history_snapshot, None, None, evidence);
+        self.spawn_turn_from_history_with_persist(
+            conv_id,
+            history_snapshot,
+            None,
+            None,
+            evidence,
+            Some((next_idx, user_persisted, auto_rename_title)),
+        );
     }
 
     pub fn edit_and_resend_message(self: &Arc<Self>, msg_index: usize, new_text: String) {
@@ -4401,6 +4529,29 @@ impl AppController {
         preferred_instance_id: Option<String>,
         commitment_evidence: Option<String>,
     ) {
+        self.spawn_turn_from_history_with_persist(
+            conv_id,
+            history_snapshot,
+            version_slot,
+            preferred_instance_id,
+            commitment_evidence,
+            None,
+        );
+    }
+
+    fn spawn_turn_from_history_with_persist(
+        self: &Arc<Self>,
+        conv_id: String,
+        history_snapshot: Vec<ChatMessage>,
+        version_slot: Option<usize>,
+        preferred_instance_id: Option<String>,
+        commitment_evidence: Option<String>,
+        pending_user_persist: Option<(
+            i64,
+            gestu_storage::models::PersistedMessage,
+            Option<String>,
+        )>,
+    ) {
         // S1b: stream buffers / status / start stamp / steering /
         // cancel all live on the ORIGINATING conversation's runtime.
         // `rt_ev` is captured by the event forwarder below; `turn_rt`
@@ -4427,6 +4578,32 @@ impl AppController {
 
         let this = self.clone();
         self.runtime.spawn(async move {
+            // Persist the new user message off the UI thread before emitting assistant events,
+            // guaranteeing strict SQLCipher write ordering without ever stalling the GPUI frame.
+            if let Some((next_idx, persisted, auto_title)) = pending_user_persist {
+                let db_ctrl = this.clone();
+                let cid = conv_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(e) =
+                        db_ctrl
+                            .conversations_db
+                            .upsert_message(&cid, next_idx, &persisted)
+                    {
+                        db_ctrl.report_db_error("save user message", &e);
+                    }
+                    if let Some(title) = auto_title {
+                        if let Err(e) = db_ctrl.conversations_db.rename_conversation(&cid, &title) {
+                            db_ctrl.report_db_error(
+                                "auto-rename conversation from first message",
+                                &e,
+                            );
+                        }
+                        db_ctrl.refresh_saved_conversation(&cid);
+                        let _ = db_ctrl.ui_tx.send(UiNotification::Refresh);
+                    }
+                })
+                .await;
+            }
             let mut candidates = this.build_candidates();
             // Phone PM chat pins its turn to the local instance when one is
             // configured; every other caller passes None and keeps the
@@ -5004,12 +5181,24 @@ impl AppController {
                 append_tail_note_to_last_user(&mut request_history_seed, &tail_note);
             }
 
+            let turn_ctx = tool_context_for_root(
+                this.registry.context.as_ref(),
+                this.registry.context.workspace_dir.clone(),
+                Some(conv_id_done.clone()),
+            );
+            let turn_hooks = gestu_tools::hooks::WorkspaceTurnHooks::new(
+                turn_ctx.workspace_dir.clone(),
+                this.data_dir.clone(),
+                true,
+                this.settings.total_privacy_mode(),
+            );
             let turn_opts = TurnOptions {
                 total_privacy: Some(this.settings.total_privacy_mode()),
                 dry_run: Some(this.settings.dry_run_mode()),
                 direct,
                 // S1b: this turn drains ITS conversation's steering queue.
                 steering_queue: Some(turn_rt.steering_queue.as_ref()),
+                hooks: Some(&turn_hooks),
                 wire_tap_agent: Some(if is_local_turn {
                     "main/local".to_string()
                 } else {
@@ -5018,11 +5207,6 @@ impl AppController {
                 ..Default::default()
             };
 
-            let turn_ctx = tool_context_for_root(
-                this.registry.context.as_ref(),
-                this.registry.context.workspace_dir.clone(),
-                Some(conv_id_done.clone()),
-            );
             let turn_registry = this.registry.with_context_keeping_shared_folders(turn_ctx);
 
             let turn = this.engine.run_turn_with_options(
@@ -5380,7 +5564,7 @@ Fix these in your next widget, and do not repeat them.",
         }
         if let Some(prompt) = last_user_prompt.map(str::trim).filter(|s| !s.is_empty()) {
             let active_ws = self.harness.workspace_root();
-            let ws_opt = active_ws.is_dir().then_some(active_ws);
+            let ws_opt = active_ws.is_dir().then_some(active_ws.clone());
             let ws_skills = SkillManager::new(self.settings.clone(), self.data_dir.clone(), ws_opt);
             let max_auto = if is_local { 1 } else { 2 };
             let max_body = if is_local { 1_500 } else { 2_200 };
@@ -5389,6 +5573,27 @@ Fix these in your next widget, and do not repeat them.",
                 if !pinned_sys_prompt.contains(&header) {
                     let body: String = skill.body.chars().take(max_body).collect();
                     sections.push(format!("{header}\n{}", body.trim()));
+                }
+            }
+            if self.settings.is_memory_enabled() {
+                let ranked = self
+                    .memory_store
+                    .search_ranked(prompt, true, true, false, None, 8);
+                let candidates: Vec<gestu_storage::models::MemoryEntry> = ranked
+                    .memories
+                    .into_iter()
+                    .map(|h| h.entry)
+                    .chain(ranked.evicted_matches.into_iter().map(|h| h.entry))
+                    .collect();
+                if !candidates.is_empty()
+                    && let Some(block) = gestu_llm::prompt::format_turn_recalled_memories(
+                        &candidates,
+                        Some(prompt),
+                        active_ws.to_str(),
+                        4,
+                    )
+                {
+                    sections.push(block);
                 }
             }
         }
@@ -5841,15 +6046,6 @@ Fix these in your next widget, and do not repeat them.",
     }
 
     fn run_harness_agent_prompt(self: &Arc<Self>, prompt: String) {
-        let candidates = self.build_candidates();
-        if candidates.is_empty() {
-            self.harness.append_transcript(
-                HarnessEntryRole::System,
-                "No AI provider configured. Open Settings -> Services or Local AI to add a provider or local model.",
-            );
-            return;
-        }
-
         let turn_rt = self.harness_runtime();
         if turn_rt.begin() {
             self.harness.append_transcript(
@@ -5876,119 +6072,7 @@ Fix these in your next widget, and do not repeat them.",
         if sandbox.is_desktop_control() {
             self.harness.reset_desktop_trace_for_turn();
         }
-
-        let mut sys_prompt = self.build_system_prompt_with_context(
-            &candidates[0],
-            false,
-            Some(&workspace_root),
-            Some(&prompt),
-        );
-        if sandbox.is_desktop_control() {
-            sys_prompt.push_str("\n\n");
-            sys_prompt.push_str(gestu_llm::prompt::DESKTOP_HARNESS_PROMPT_SECTION);
-            sys_prompt.push_str(&format!(
-                "\n- Active harness mode: {} (live desktop tools enabled via consent gates; workspace file mutations and PowerShell are protected).\n- Plan mode: {}\n",
-                sandbox.label(),
-                if plan_mode {
-                    "ON (outline steps clearly before executing desktop actions)"
-                } else {
-                    "OFF"
-                }
-            ));
-        } else {
-            sys_prompt.push_str("\n\n## Gestu Harness Coding Workspace\n");
-            sys_prompt.push_str(&format!(
-                "- Active workspace directory: {}\n- Sandbox mode: {}\n- Plan mode: {}\n- Skill authoring: When asked to create or update a skill, call `skill_create(name, description, instructions, triggers?, scope?)` directly (`scope=\"workspace\"` saves under `.gestu-harness/skills/<name>/SKILL.md`; `scope=\"global\"` installs for all chats and workspaces).\n",
-                workspace_root.display(),
-                sandbox.label(),
-                if plan_mode {
-                    "ON (call submit_plan with your steps and wait for approval before modifying files)"
-                } else {
-                    "OFF"
-                }
-            ));
-            if matches!(sandbox, HarnessSandboxMode::ReadOnly) {
-                sys_prompt.push_str(
-                    "- Sandbox policy: READ-ONLY. Do not write, delete, or mutate workspace files.\n",
-                );
-            }
-            if !instructions.is_empty() {
-                sys_prompt.push_str("\n### Workspace Instructions (GESTU.md)\n");
-                for inst in &instructions {
-                    sys_prompt.push_str(&format!(
-                        "\n#### {} ({})\n{}\n",
-                        inst.file_name,
-                        inst.path.display(),
-                        inst.content.trim()
-                    ));
-                }
-            }
-        }
-
-        // Convert recent Harness transcript entries into ChatMessage history
         let transcript = self.harness.transcript();
-        let mut history: Vec<ChatMessage> = transcript
-            .iter()
-            .filter_map(|e| {
-                let role = match e.role {
-                    HarnessEntryRole::User => ChatRole::User,
-                    HarnessEntryRole::Assistant => ChatRole::Assistant,
-                    HarnessEntryRole::System => return None,
-                };
-                Some(ChatMessage {
-                    id: e.id.clone(),
-                    role,
-                    parts: vec![MessagePart::Text(e.content.clone())],
-                    attachments: Vec::new(),
-                    ui_submission: None,
-                    pending: false,
-                    fallback_service_name: None,
-                    status_note: false,
-                    responses_id: None,
-                    timestamp_epoch_ms: e.timestamp_epoch_ms,
-                    stat: None,
-                    created_files: Vec::new(),
-                })
-            })
-            .collect();
-        let needs_prompt_push = history
-            .last()
-            .is_none_or(|m| m.role != ChatRole::User || m.text().trim() != prompt.trim());
-        if needs_prompt_push {
-            history.push(ChatMessage {
-                id: Uuid::new_v4().to_string(),
-                role: ChatRole::User,
-                parts: vec![MessagePart::Text(prompt)],
-                attachments: Vec::new(),
-                ui_submission: None,
-                pending: false,
-                fallback_service_name: None,
-                status_note: false,
-                responses_id: None,
-                timestamp_epoch_ms: Utc::now().timestamp_millis(),
-                stat: None,
-                created_files: Vec::new(),
-            });
-        }
-
-        // Append compact live browser & desktop context to the trailing transient user message
-        // (NEVER mutating the system prompt, preserving KV prefix cache).
-        let mut ephemeral_notes: Vec<String> = Vec::new();
-        if let Some(browser_note) = crate::browser_pane::format_browser_state_for_model() {
-            ephemeral_notes.push(browser_note);
-        }
-        if let Some(desktop_note) = self.format_desktop_state_for_model() {
-            ephemeral_notes.push(desktop_note);
-        }
-        if !ephemeral_notes.is_empty() {
-            append_tail_note_to_last_user(&mut history, &ephemeral_notes.join("\n\n"));
-        }
-
-        // Per-dispatch registry rooted at the harness workspace: the system prompt above
-        // names `workspace_root`, the shell tool's cwd is `ctx.workspace_dir`, and the fs
-        // tools are confined to that same root — one root for the whole harness turn.
-        let harness_registry =
-            self.build_tool_registry_for_root(workspace_root.clone(), Some(harness_conv_id));
 
         let this = Arc::clone(self);
         let ws_for_ev = workspace_root.clone();
@@ -6007,6 +6091,127 @@ Fix these in your next widget, and do not repeat them.",
                 rt: turn_rt.clone(),
                 harness: this.harness.clone(),
             };
+
+            let candidates = this.build_candidates();
+            if candidates.is_empty() {
+                this.harness.append_transcript(
+                    HarnessEntryRole::System,
+                    "No AI provider configured. Open Settings -> Services or Local AI to add a provider or local model.",
+                );
+                return;
+            }
+
+            let mut sys_prompt = this.build_system_prompt_with_context(
+                &candidates[0],
+                false,
+                Some(&workspace_root),
+                Some(&prompt),
+            );
+            if sandbox.is_desktop_control() {
+                sys_prompt.push_str("\n\n");
+                sys_prompt.push_str(gestu_llm::prompt::DESKTOP_HARNESS_PROMPT_SECTION);
+                sys_prompt.push_str(&format!(
+                    "\n- Active harness mode: {} (live desktop tools enabled via consent gates; workspace file mutations and PowerShell are protected).\n- Plan mode: {}\n",
+                    sandbox.label(),
+                    if plan_mode {
+                        "ON (outline steps clearly before executing desktop actions)"
+                    } else {
+                        "OFF"
+                    }
+                ));
+            } else {
+                sys_prompt.push_str("\n\n## Gestu Harness Coding Workspace\n");
+                sys_prompt.push_str(&format!(
+                    "- Active workspace directory: {}\n- Sandbox mode: {}\n- Plan mode: {}\n- Skill authoring: When asked to create or update a skill, call `skill_create(name, description, instructions, triggers?, scope?)` directly (`scope=\"workspace\"` saves under `.gestu-harness/skills/<name>/SKILL.md`; `scope=\"global\"` installs for all chats and workspaces).\n",
+                    workspace_root.display(),
+                    sandbox.label(),
+                    if plan_mode {
+                        "ON (call submit_plan with your steps and wait for approval before modifying files)"
+                    } else {
+                        "OFF"
+                    }
+                ));
+                if matches!(sandbox, HarnessSandboxMode::ReadOnly) {
+                    sys_prompt.push_str(
+                        "- Sandbox policy: READ-ONLY. Do not write, delete, or mutate workspace files.\n",
+                    );
+                }
+                if !instructions.is_empty() {
+                    sys_prompt.push_str("\n### Workspace Instructions (GESTU.md)\n");
+                    for inst in &instructions {
+                        sys_prompt.push_str(&format!(
+                            "\n#### {} ({})\n{}\n",
+                            inst.file_name,
+                            inst.path.display(),
+                            inst.content.trim()
+                        ));
+                    }
+                }
+            }
+
+            // Convert recent Harness transcript entries into ChatMessage history
+            let mut history: Vec<ChatMessage> = transcript
+                .iter()
+                .filter_map(|e| {
+                    let role = match e.role {
+                        HarnessEntryRole::User => ChatRole::User,
+                        HarnessEntryRole::Assistant => ChatRole::Assistant,
+                        HarnessEntryRole::System => return None,
+                    };
+                    Some(ChatMessage {
+                        id: e.id.clone(),
+                        role,
+                        parts: vec![MessagePart::Text(e.content.clone())],
+                        attachments: Vec::new(),
+                        ui_submission: None,
+                        pending: false,
+                        fallback_service_name: None,
+                        status_note: false,
+                        responses_id: None,
+                        timestamp_epoch_ms: e.timestamp_epoch_ms,
+                        stat: None,
+                        created_files: Vec::new(),
+                    })
+                })
+                .collect();
+            let needs_prompt_push = history
+                .last()
+                .is_none_or(|m| m.role != ChatRole::User || m.text().trim() != prompt.trim());
+            if needs_prompt_push {
+                history.push(ChatMessage {
+                    id: Uuid::new_v4().to_string(),
+                    role: ChatRole::User,
+                    parts: vec![MessagePart::Text(prompt)],
+                    attachments: Vec::new(),
+                    ui_submission: None,
+                    pending: false,
+                    fallback_service_name: None,
+                    status_note: false,
+                    responses_id: None,
+                    timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                    stat: None,
+                    created_files: Vec::new(),
+                });
+            }
+
+            // Append compact live browser & desktop context to the trailing transient user message
+            // (NEVER mutating the system prompt, preserving KV prefix cache).
+            let mut ephemeral_notes: Vec<String> = Vec::new();
+            if let Some(browser_note) = crate::browser_pane::format_browser_state_for_model() {
+                ephemeral_notes.push(browser_note);
+            }
+            if let Some(desktop_note) = this.format_desktop_state_for_model() {
+                ephemeral_notes.push(desktop_note);
+            }
+            if !ephemeral_notes.is_empty() {
+                append_tail_note_to_last_user(&mut history, &ephemeral_notes.join("\n\n"));
+            }
+
+            // Per-dispatch registry rooted at the harness workspace: the system prompt above
+            // names `workspace_root`, the shell tool's cwd is `ctx.workspace_dir`, and the fs
+            // tools are confined to that same root — one root for the whole harness turn.
+            let harness_registry =
+                this.build_tool_registry_for_root(workspace_root.clone(), Some(harness_conv_id));
 
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TurnEvent>();
             let harness_ev = this.harness.clone();
@@ -6117,6 +6322,12 @@ Fix these in your next widget, and do not repeat them.",
                 got_reply
             });
 
+            let turn_hooks = gestu_tools::hooks::WorkspaceTurnHooks::new(
+                ws_for_ev.clone(),
+                this.data_dir.clone(),
+                true,
+                this.settings.total_privacy_mode(),
+            );
             let turn_opts = TurnOptions {
                 total_privacy: Some(this.settings.total_privacy_mode()),
                 dry_run: Some(harness_effective_dry_run(
@@ -6124,6 +6335,7 @@ Fix these in your next widget, and do not repeat them.",
                     sandbox,
                 )),
                 steering_queue: Some(turn_rt.steering_queue.as_ref()),
+                hooks: Some(&turn_hooks),
                 wire_tap_agent: Some(if sandbox.is_desktop_control() {
                     "main/harness-desktop".to_string()
                 } else {
@@ -7570,10 +7782,17 @@ Fix these in your next widget, and do not repeat them.",
             }
         });
 
+        let turn_hooks = gestu_tools::hooks::WorkspaceTurnHooks::new(
+            worktree_path.clone(),
+            self.data_dir.clone(),
+            !matches!(preset, gestu_storage::models::SafetyPreset::Safe),
+            self.settings.total_privacy_mode(),
+        );
         let turn_opts = TurnOptions {
             total_privacy: Some(self.settings.total_privacy_mode()),
             dry_run: Some(self.settings.dry_run_mode()),
             steering_queue: Some(turn_rt.steering_queue.as_ref()),
+            hooks: Some(&turn_hooks),
             wire_tap_agent: Some("main/dispatch".to_string()),
             ..Default::default()
         };
@@ -8408,12 +8627,10 @@ pub fn pm_task_action(
     }
 }
 
-/// Phone Turbo toggle: sets the desktop Full Access bool AND the
-/// safety preset together (FullAccess on, Safe off). The preset half
-/// matters: dispatch/chat toolsets are filtered by preset, so the
-/// bool alone would skip prompts while still hiding write tools.
-/// Returns the settled Turbo state. Relay updates (snapshot, chat,
-/// job statuses) are unaffected by the toggle either way.
+/// Unified Full Access (Turbo) toggle: sets the desktop Full Access bool, the
+/// safety preset, AND the Harness sandbox mode together so Chat, Harness,
+/// Settings, and Phone always reflect the exact same setting.
+/// Returns the settled Full Access state.
 pub fn set_pm_turbo(ctrl: &AppController, enabled: bool) -> bool {
     if enabled && ctrl.is_feature_locked(gestu_llm::pro::ProFeature::FullAccessMode) {
         ctrl.notify_feature_locked(gestu_llm::pro::ProFeature::FullAccessMode);
@@ -8423,8 +8640,20 @@ pub fn set_pm_turbo(ctrl: &AppController, enabled: bool) -> bool {
     ctrl.settings.set_safety_preset(if enabled {
         SafetyPreset::FullAccess
     } else {
-        SafetyPreset::Safe
+        SafetyPreset::Standard
     });
+    if enabled {
+        ctrl.settings
+            .set_harness_sandbox_mode(HarnessSandboxMode::FullAccess);
+        ctrl.harness
+            .set_sandbox_mode_silent(HarnessSandboxMode::FullAccess);
+    } else if ctrl.harness.sandbox_mode() == HarnessSandboxMode::FullAccess {
+        ctrl.settings
+            .set_harness_sandbox_mode(HarnessSandboxMode::WorkspaceWrite);
+        ctrl.harness
+            .set_sandbox_mode_silent(HarnessSandboxMode::WorkspaceWrite);
+    }
+    let _ = ctrl.ui_tx.send(UiNotification::Refresh);
     ctrl.is_full_access_effective()
 }
 
@@ -8899,6 +9128,127 @@ pub fn expand_at_mentions_in_prompt(raw: &str, workspace_root: &Path) -> String 
     }
 }
 
+fn resolve_subagent_candidates(
+    settings: &gestu_storage::settings::AppSettings,
+    base: Vec<ProviderCandidate>,
+    req_model: Option<&str>,
+    req_effort: Option<&str>,
+) -> Vec<ProviderCandidate> {
+    if base.is_empty() {
+        return base;
+    }
+    let total_privacy = settings.total_privacy_mode();
+    let mut out = base;
+
+    if let Some(raw_model) = req_model.map(str::trim).filter(|s| !s.is_empty()) {
+        let low = raw_model.to_ascii_lowercase();
+        let primary_is_free_managed = out[0].credentials.is_free_managed_route;
+        // 1. Exact/case-insensitive match against configured candidate model_id or service.id.
+        if let Some(pos) = out.iter().position(|c| {
+            (!total_privacy || gestu_llm::catalog::is_local_endpoint(&c.service, &c.credentials))
+                && (c.credentials.model_id.eq_ignore_ascii_case(raw_model)
+                    || c.service.id.eq_ignore_ascii_case(raw_model))
+        }) {
+            if pos > 0 {
+                let chosen = out.remove(pos);
+                out.insert(0, chosen);
+            }
+        } else if let Some(tier_pos) = match_tier_candidate(&out, &low, total_privacy, primary_is_free_managed) {
+            if tier_pos > 0 {
+                let chosen = out.remove(tier_pos);
+                out.insert(0, chosen);
+            }
+        } else {
+            // 3. Direct model ID override on a matching BYOK provider (never mutate managed routes).
+            let target_provider = infer_provider_for_model(&low);
+            if let Some(pos) = out.iter().position(|c| {
+                !c.credentials.is_managed_route
+                    && !c.credentials.is_free_managed_route
+                    && (!primary_is_free_managed || target_provider == Some(c.service.id))
+                    && (!total_privacy
+                        || gestu_llm::catalog::is_local_endpoint(&c.service, &c.credentials))
+                    && (target_provider == Some(c.service.id)
+                        || target_provider.is_none() && c.service.id == out[0].service.id)
+            }) {
+                let mut chosen = out.remove(pos);
+                chosen.credentials.model_id = raw_model.to_string();
+                out.insert(0, chosen);
+            } else {
+                tracing::debug!(
+                    requested_model = raw_model,
+                    "subagent model override could not be matched to a permitted provider; keeping parent model"
+                );
+            }
+        }
+    }
+
+    if let Some(eff) = req_effort.map(str::trim).filter(|s| !s.is_empty()) {
+        out[0].credentials.thinking_effort = eff.to_string();
+    }
+    out
+}
+
+fn match_tier_candidate(
+    candidates: &[ProviderCandidate],
+    tier: &str,
+    total_privacy: bool,
+    primary_is_free_managed: bool,
+) -> Option<usize> {
+    let want_fast = matches!(tier, "fast" | "cheap" | "haiku" | "flash" | "small");
+    let want_balanced = matches!(tier, "balanced" | "sonnet" | "mid" | "medium");
+    let want_strong = matches!(tier, "strong" | "opus" | "frontier" | "heavy" | "best");
+    if !(want_fast || want_balanced || want_strong) {
+        return None;
+    }
+    // Never silently jump from Free managed cloud onto a paid personal key for a generic tier alias.
+    if primary_is_free_managed {
+        return Some(0);
+    }
+    candidates.iter().position(|c| {
+        if total_privacy && !gestu_llm::catalog::is_local_endpoint(&c.service, &c.credentials) {
+            return false;
+        }
+        let m = c.credentials.model_id.to_ascii_lowercase();
+        if want_fast {
+            m.contains("haiku")
+                || m.contains("flash")
+                || m.contains("mini")
+                || m.contains("nano")
+                || m.contains("lite")
+                || m.contains("fast")
+        } else if want_balanced {
+            m.contains("sonnet") || m.contains("plus") || m.contains("pro-flash")
+        } else {
+            m.contains("opus")
+                || m.contains("ultra")
+                || m.contains("max")
+                || m.contains("fable")
+                || m.contains("frontier")
+        }
+    })
+}
+
+fn infer_provider_for_model(model_lower: &str) -> Option<&'static str> {
+    if model_lower.contains("claude") {
+        Some("anthropic")
+    } else if model_lower.starts_with("gpt-")
+        || model_lower.starts_with("o3")
+        || model_lower.starts_with("o4")
+    {
+        Some("openai")
+    } else if model_lower.contains("gemini") {
+        Some("google")
+    } else if model_lower.contains("deepseek") {
+        Some("deepseek")
+    } else if model_lower.contains("grok") {
+        Some("xai")
+    } else if model_lower.contains("muse") {
+        Some("meta")
+    } else {
+        None
+    }
+}
+
 struct AppSubagentRunner {
     ctrl: std::sync::Weak<AppController>,
 }
@@ -8913,7 +9263,12 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
             let Some(ctrl) = weak.upgrade() else {
                 return Err("Gestu Desktop controller is shutting down.".into());
             };
-            let candidates = ctrl.build_candidates();
+            let candidates = resolve_subagent_candidates(
+                &ctrl.settings,
+                ctrl.build_candidates(),
+                req.model.as_deref(),
+                req.effort.as_deref(),
+            );
             if candidates.is_empty() {
                 return Err("No AI model or provider is configured for subagents.".into());
             }
@@ -9106,20 +9461,48 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
                 .as_deref()
                 .map(|b| format!("- Git worktree branch: `{b}`\n"))
                 .unwrap_or_default();
+            let team_id = req
+                .parent_conversation_id
+                .as_deref()
+                .unwrap_or("default");
+            let team_block = gestu_tools::team::TeamHub::global().format_team_coordination_block(
+                team_id,
+                &req.agent_id,
+                gestu_tools::subagent::SubagentManager::global(),
+            );
             sys_prompt.push_str(&format!(
-                "\n\n## Subagent Role: {} ({})\n- Mode: {}\n- Workspace root: {}\n\
+                "\n\n## Subagent Role: {} ({})\n- Mode: {}\n- Model: {}\n- Effort: {}\n- Workspace root: {}\n\
                  {branch_guidance}{shell_guidance}{browser_guidance}\
-                 - You cannot spawn nested subagents. Stay focused on your assigned scope and return concrete findings or verification results.\n",
+                 - You cannot spawn nested subagents. Stay focused on your assigned scope and return concrete findings or verification results.\n\n{team_block}\n",
                 req.role,
                 req.agent_id,
                 req.mode,
+                candidates[0].credentials.model_id,
+                candidates[0].credentials.thinking_effort,
                 run_root.display(),
             ));
 
+            let buffered_peer_msgs = gestu_tools::team::TeamHub::global().drain_inbox(
+                team_id,
+                &req.agent_id,
+                true,
+                false,
+                &ctrl.data_dir,
+            );
+            let mut prompt_text = req.prompt.clone();
+            if !buffered_peer_msgs.is_empty() {
+                prompt_text.push_str("\n\n[Unread team messages received before this turn]\n");
+                for m in buffered_peer_msgs {
+                    prompt_text.push_str(&format!(
+                        "- From {} ({}): {}\n",
+                        m.from_role, m.from_id, m.content
+                    ));
+                }
+            }
             let user_msg = ChatMessage {
                 id: Uuid::new_v4().to_string(),
                 role: ChatRole::User,
-                parts: vec![MessagePart::Text(req.prompt.clone())],
+                parts: vec![MessagePart::Text(prompt_text)],
                 attachments: Vec::new(),
                 ui_submission: None,
                 pending: false,
@@ -9131,6 +9514,11 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
                 created_files: Vec::new(),
             };
             let prior_len = req.prior_history.len();
+            gestu_tools::subagent::SubagentManager::global()
+                .begin_live_turn(&req.agent_id, user_msg.clone());
+            if let Some(ref parent_conv) = req.parent_conversation_id {
+                crate::ui::agents::auto_open_on_spawn(&ctrl, parent_conv, &req.agent_id);
+            }
             let mut turn_history = req.prior_history;
             turn_history.push(user_msg);
 
@@ -9217,8 +9605,28 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
                             }
                             should_refresh = true;
                         }
-                        gestu_llm::engine::TurnEvent::TextDelta(_) => {
-                            if last_ui_ping.elapsed() >= Duration::from_millis(600) {
+                        gestu_llm::engine::TurnEvent::MessageAppended(msg) => {
+                            gestu_tools::subagent::SubagentManager::global()
+                                .append_live_message(&prog_agent_id, (*msg).clone());
+                            should_refresh = true;
+                        }
+                        gestu_llm::engine::TurnEvent::ReasoningDelta(delta) => {
+                            gestu_tools::subagent::SubagentManager::global().append_live_delta(
+                                &prog_agent_id,
+                                None,
+                                Some(&delta),
+                            );
+                            if last_ui_ping.elapsed() >= Duration::from_millis(350) {
+                                should_refresh = true;
+                            }
+                        }
+                        gestu_llm::engine::TurnEvent::TextDelta(delta) => {
+                            gestu_tools::subagent::SubagentManager::global().append_live_delta(
+                                &prog_agent_id,
+                                Some(&delta),
+                                None,
+                            );
+                            if last_ui_ping.elapsed() >= Duration::from_millis(350) {
                                 let secs = prog_start.elapsed().as_secs();
                                 let activity = format!(
                                     "Writing summary ({tool_calls} tool{}, {secs}s)",
@@ -9242,6 +9650,8 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
                 }
             });
 
+            let mut peer_rx = gestu_tools::subagent::SubagentManager::global()
+                .attach_peer_channel(&req.agent_id);
             let turn_res = ctrl
                 .engine
                 .run_turn_with_options(
@@ -9260,6 +9670,7 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
                         // ScopedExecutor enforces preset & readonly file-write protection directly;
                         // setting dry_run=false allows execute_shell_command to run when permitted.
                         dry_run: Some(false),
+                        steering_rx: Some(&mut peer_rx),
                         wire_tap_agent: Some(format!(
                             "main/{}",
                             req.role

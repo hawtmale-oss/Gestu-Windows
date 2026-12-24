@@ -1159,6 +1159,7 @@ pub fn import_claude_mcp_from_file(
                 args: d.args,
                 env: d.env,
                 cwd: String::new(),
+                oauth: None,
             });
             added += 1;
         } else {
@@ -1300,6 +1301,7 @@ fn render_mcp_card(
                                             cwd: String::new(),
                                             transport_type: McpTransportType::Stdio,
                                             require_write_confirmation: true,
+                                            oauth: None,
                                         },
                                         c_add.clone(),
                                     );
@@ -1323,6 +1325,7 @@ fn render_mcp_card(
                                             cwd: String::new(),
                                             transport_type: McpTransportType::Http,
                                             require_write_confirmation: true,
+                                            oauth: None,
                                         },
                                         c_add.clone(),
                                     );

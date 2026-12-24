@@ -580,7 +580,31 @@ pub mod imp {
         block
     }
 
-    struct OwnedHandle(Handle);
+    pub struct SpawnedSandboxedProcess {
+        pub pid: u32,
+        pub h_process: Handle,
+        pub h_thread: Handle,
+        pub job: OwnedJob,
+        pub out_r: Handle,
+        pub err_r: Handle,
+        pub backend: &'static str,
+        pub network_blocked: bool,
+        pub job_limits_applied: bool,
+        pub env_secrets_stripped: usize,
+        pub ephemeral_dir: Option<EphemeralDir>,
+    }
+
+    impl SpawnedSandboxedProcess {
+        pub fn into_stdout_stderr_files(self) -> (OwnedHandle, OwnedJob, File, File, Option<EphemeralDir>, u32, bool) {
+            let proc_guard = OwnedHandle(self.h_process);
+            let _thread_guard = OwnedHandle(self.h_thread);
+            let out_file = unsafe { File::from_raw_handle(self.out_r as *mut std::ffi::c_void) };
+            let err_file = unsafe { File::from_raw_handle(self.err_r as *mut std::ffi::c_void) };
+            (proc_guard, self.job, out_file, err_file, self.ephemeral_dir, self.pid, self.network_blocked)
+        }
+    }
+
+    pub struct OwnedHandle(pub Handle);
     impl Drop for OwnedHandle {
         fn drop(&mut self) {
             if self.0 != 0 && self.0 != INVALID_HANDLE {
@@ -591,8 +615,11 @@ pub mod imp {
         }
     }
 
-    struct OwnedJob(Handle);
+    pub struct OwnedJob(Handle);
     impl OwnedJob {
+        pub fn terminate_all_pub(&self) {
+            self.terminate_all();
+        }
         fn create_hardened() -> Result<Self, String> {
             unsafe {
                 let h = CreateJobObjectW(null(), null());
@@ -659,7 +686,7 @@ pub mod imp {
         }
     }
 
-    struct EphemeralDir(PathBuf);
+    pub struct EphemeralDir(PathBuf);
     impl Drop for EphemeralDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -882,32 +909,43 @@ pub mod imp {
         }
     }
 
-    fn wait_and_collect(
-        pi: ProcessInformation,
-        job: OwnedJob,
-        out_r: Handle,
-        err_r: Handle,
+    pub fn poll_process_exit(h_process: Handle) -> Option<i32> {
+        unsafe {
+            let wait = WaitForSingleObject(h_process, 0);
+            if wait == WAIT_OBJECT_0 {
+                let mut exit_code: Dword = 0;
+                GetExitCodeProcess(h_process, &mut exit_code);
+                Some(exit_code as i32)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn start_and_collect(
+        spawned: SpawnedSandboxedProcess,
         timeout: Duration,
         max_stdout: usize,
         max_stderr: usize,
-        backend: &'static str,
-        network_blocked: bool,
-        env_secrets_stripped: usize,
         attach_pid: Option<&crate::registry::AttachToJobFn>,
     ) -> Result<SandboxedShellResult, String> {
-        let _proc_guard = OwnedHandle(pi.h_process);
-        let _thread_guard = OwnedHandle(pi.h_thread);
-        let job_limits_applied = job.assign(pi.h_process);
+        let backend = spawned.backend;
+        let network_blocked = spawned.network_blocked;
+        let job_limits_applied = spawned.job_limits_applied;
+        let env_secrets_stripped = spawned.env_secrets_stripped;
+        let pid = spawned.pid;
+        let h_process = spawned.h_process;
+        let h_thread = spawned.h_thread;
+        let _proc_guard = OwnedHandle(h_process);
+        let _thread_guard = OwnedHandle(h_thread);
+        let _ephemeral = spawned.ephemeral_dir;
+        let job = spawned.job;
         if let Some(attach) = attach_pid {
-            attach(pi.dw_process_id);
+            attach(pid);
         }
 
-        unsafe {
-            ResumeThread(pi.h_thread);
-        }
-
-        let out_file = unsafe { File::from_raw_handle(out_r as *mut std::ffi::c_void) };
-        let err_file = unsafe { File::from_raw_handle(err_r as *mut std::ffi::c_void) };
+        let out_file = unsafe { File::from_raw_handle(spawned.out_r as *mut std::ffi::c_void) };
+        let err_file = unsafe { File::from_raw_handle(spawned.err_r as *mut std::ffi::c_void) };
 
         let count = crate::progress::current();
         let err_count = count.clone();
@@ -921,19 +959,16 @@ pub mod imp {
         loop {
             let remaining = timeout.saturating_sub(start.elapsed());
             let slice_ms = remaining.as_millis().min(250) as Dword;
-            let wait = unsafe { WaitForSingleObject(pi.h_process, slice_ms) };
-            if wait == WAIT_OBJECT_0 {
-                break;
-            }
-            if wait != WAIT_TIMEOUT {
+            let wait = unsafe { WaitForSingleObject(h_process, slice_ms) };
+            if wait == WAIT_OBJECT_0 || wait != WAIT_TIMEOUT {
                 break;
             }
             if start.elapsed() >= timeout {
                 timed_out = true;
                 job.terminate_all();
                 unsafe {
-                    TerminateProcess(pi.h_process, 1);
-                    WaitForSingleObject(pi.h_process, 2000);
+                    TerminateProcess(h_process, 1);
+                    WaitForSingleObject(h_process, 2000);
                 }
                 break;
             }
@@ -944,7 +979,7 @@ pub mod imp {
 
         let mut exit_code: Dword = 1;
         unsafe {
-            GetExitCodeProcess(pi.h_process, &mut exit_code);
+            GetExitCodeProcess(h_process, &mut exit_code);
         }
         let (stdout, stdout_truncated) = out_thread.join().unwrap_or_default();
         let (stderr, stderr_truncated) = err_thread.join().unwrap_or_default();
@@ -963,20 +998,17 @@ pub mod imp {
         })
     }
 
-    /// Executes `powershell.exe -NoProfile -NonInteractive -EncodedCommand <encoded_cmd>` inside
+    /// Spawns `powershell.exe -NoProfile -NonInteractive -EncodedCommand <encoded_cmd>` inside
     /// a real Windows kernel sandbox (`AppContainer` for `WorkspaceWrite`, or `RestrictedToken`
-    /// Low Integrity for `ReadOnly`), guarded by a hardened Win32 Job Object.
-    pub fn run_sandboxed_powershell_sync(
+    /// Low Integrity for `ReadOnly`), assigned to a hardened Win32 Job Object and resumed.
+    /// Shared by both foreground `execute_shell_command` and background `bg_start`.
+    pub fn spawn_sandboxed_powershell(
         encoded_cmd: &str,
         cwd: &Path,
         extra_env: &BTreeMap<String, String>,
         mode: SandboxMode,
         allow_network: bool,
-        timeout: Duration,
-        max_stdout: usize,
-        max_stderr: usize,
-        attach_pid: Option<&crate::registry::AttachToJobFn>,
-    ) -> Result<SandboxedShellResult, String> {
+    ) -> Result<SpawnedSandboxedProcess, String> {
         let ps_exe = std::env::var("SystemRoot")
             .map(|sr| format!(r"{sr}\System32\WindowsPowerShell\v1.0\powershell.exe"))
             .unwrap_or_else(|_| {
@@ -1079,19 +1111,21 @@ pub mod imp {
                         return Err(format!("CreateProcessAsUserW(ReadOnly) failed: {err}"));
                     }
 
-                    wait_and_collect(
-                        pi,
+                    let job_limits_applied = job.assign(pi.h_process);
+                    ResumeThread(pi.h_thread);
+                    Ok(SpawnedSandboxedProcess {
+                        pid: pi.dw_process_id,
+                        h_process: pi.h_process,
+                        h_thread: pi.h_thread,
                         job,
                         out_r,
                         err_r,
-                        timeout,
-                        max_stdout,
-                        max_stderr,
-                        "restricted_low_il_readonly",
-                        false,
-                        stripped,
-                        attach_pid,
-                    )
+                        backend: "restricted_low_il_readonly",
+                        network_blocked: true,
+                        job_limits_applied,
+                        env_secrets_stripped: stripped,
+                        ephemeral_dir: None,
+                    })
                 }
             }
             SandboxMode::WorkspaceWrite => {
@@ -1104,7 +1138,7 @@ pub mod imp {
                     }
                     format!("Failed to create sandbox temp dir: {e}")
                 })?;
-                let _ephemeral = EphemeralDir(scratch_dir.clone());
+                let ephemeral = EphemeralDir(scratch_dir.clone());
 
                 if let Err(e) = grant_sid_dir_access(cwd, ac_sid, FILE_ALL_ACCESS) {
                     unsafe {
@@ -1249,23 +1283,43 @@ pub mod imp {
                         return Err(format!("CreateProcessW(AppContainer) failed: {err}"));
                     }
 
-                    wait_and_collect(
-                        pi,
+                    let job_limits_applied = job.assign(pi.h_process);
+                    ResumeThread(pi.h_thread);
+                    Ok(SpawnedSandboxedProcess {
+                        pid: pi.dw_process_id,
+                        h_process: pi.h_process,
+                        h_thread: pi.h_thread,
                         job,
                         out_r,
                         err_r,
-                        timeout,
-                        max_stdout,
-                        max_stderr,
-                        "appcontainer_workspace_write",
-                        !allow_network,
-                        stripped,
-                        attach_pid,
-                    )
+                        backend: "appcontainer_workspace_write",
+                        network_blocked: !allow_network,
+                        job_limits_applied,
+                        env_secrets_stripped: stripped,
+                        ephemeral_dir: Some(ephemeral),
+                    })
                 }
             }
             SandboxMode::Off => Err("SandboxMode::Off should use unsandboxed host runner".into()),
         }
+    }
+
+    /// Executes `powershell.exe -NoProfile -NonInteractive -EncodedCommand <encoded_cmd>` inside
+    /// a real Windows kernel sandbox (`AppContainer` for `WorkspaceWrite`, or `RestrictedToken`
+    /// Low Integrity for `ReadOnly`), guarded by a hardened Win32 Job Object.
+    pub fn run_sandboxed_powershell_sync(
+        encoded_cmd: &str,
+        cwd: &Path,
+        extra_env: &BTreeMap<String, String>,
+        mode: SandboxMode,
+        allow_network: bool,
+        timeout: Duration,
+        max_stdout: usize,
+        max_stderr: usize,
+        attach_pid: Option<&crate::registry::AttachToJobFn>,
+    ) -> Result<SandboxedShellResult, String> {
+        let spawned = spawn_sandboxed_powershell(encoded_cmd, cwd, extra_env, mode, allow_network)?;
+        start_and_collect(spawned, timeout, max_stdout, max_stderr, attach_pid)
     }
 }
 

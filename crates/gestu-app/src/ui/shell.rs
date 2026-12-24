@@ -221,6 +221,7 @@ pub struct GestuShell {
     preview_editor: Entity<TextareaState>,
     plan_editor: crate::ui::approvals::PlanEditorInputs,
     harness_terminal: Entity<InputState>,
+    subagent_followup: Entity<InputState>,
     projects_state: Arc<Mutex<ProjectsUiState>>,
     settings_inputs: SettingsInputs,
     onboarding_step: Arc<Mutex<OnboardingStep>>,
@@ -238,7 +239,7 @@ pub struct GestuShell {
     auto_scroll_running: Arc<AtomicBool>,
     status_banner: Option<String>,
     transcript_scroll: gpui_kit::ScrollHandle,
-    scroll_memo: std::rc::Rc<std::cell::RefCell<(String, usize, bool)>>,
+    scroll_memo: std::rc::Rc<std::cell::RefCell<(String, usize, bool, f32)>>,
     follow_lock: std::rc::Rc<std::cell::Cell<bool>>,
     transcript_window: std::rc::Rc<std::cell::Cell<usize>>,
     sidebar_auto_collapsed: bool,
@@ -286,6 +287,10 @@ impl GestuShell {
         let harness_terminal = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("PowerShell command (Enter to run in workspace)...")
+        });
+        let subagent_followup = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Send follow-up to this subagent...")
         });
         let projects_prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -409,6 +414,30 @@ impl GestuShell {
                     if !cmd.trim().is_empty() {
                         ht_clone.update(cx, |st, c| st.set_value("", window, c));
                         harness_for_term.run_powershell_command(cmd);
+                        cx.notify();
+                    }
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+
+        let sf_clone = subagent_followup.clone();
+        let sf_ctrl = ctrl.clone();
+        let sf_sub = cx.subscribe_in(
+            &subagent_followup,
+            window,
+            move |_this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
+                    let text = sf_clone.read(cx).value().to_string();
+                    let cid = read_recover(&sf_ctrl.current_conversation_id).clone();
+                    if !text.trim().is_empty()
+                        && let Some(aid) = super::agents::selected_agent_for(&cid)
+                    {
+                        sf_clone.update(cx, |st, c| st.set_value("", window, c));
+                        sf_ctrl.send_subagent_followup(aid, text);
                         cx.notify();
                     }
                 }
@@ -846,6 +875,7 @@ impl GestuShell {
             preview_editor,
             plan_editor,
             harness_terminal,
+            subagent_followup,
             projects_state,
             workspace: Default::default(),
             settings_inputs,
@@ -876,6 +906,7 @@ impl GestuShell {
                 hp_sub,
                 pe_sub,
                 ht_sub,
+                sf_sub,
                 search_sub,
                 help_search_sub,
                 palette_search_sub,
@@ -1741,12 +1772,10 @@ impl Render for GestuShell {
                                 ctrl_r.harness.set_workspace_root(wt);
                             }
                             ctrl_r.select_conversation(&conversation_id);
-                            let msgs = read_recover(&ctrl_r.chat_messages).as_ref().clone();
-                            ctrl_r.harness.load_conversation_messages(&msgs);
-                            *write_recover(&ctrl_r.active_route) = AppRoute::Harness;
+                            *write_recover(&ctrl_r.active_route) = AppRoute::Chat;
                             let _ = ctrl_r
                                 .ui_tx
-                                .send(UiNotification::Navigate(AppRoute::Harness));
+                                .send(UiNotification::Navigate(AppRoute::Chat));
                         }
                         ReviewUiAction::Line { path, line, side } => {
                             let existing = {
@@ -2018,8 +2047,9 @@ impl Render for GestuShell {
             && crate::ui::chat::compact_nav(win_width_px, cur_geom.height);
         let agents_visible =
             active_route == AppRoute::Chat && super::agents::visible(&ctrl, win_width_px);
-        let agents_panel =
-            agents_visible.then(|| super::agents::panel(&ctrl, &palette, win_width_px));
+        let agents_panel = agents_visible.then(|| {
+            super::agents::panel(&ctrl, &palette, win_width_px, &self.subagent_followup)
+        });
 
         let sidebar_collapsed = self.ctrl.sidebar_collapsed.load(Ordering::SeqCst);
         let today_drawer_open = self.ctrl.today_drawer_open.load(Ordering::SeqCst);
@@ -2943,7 +2973,9 @@ impl Render for GestuShell {
                             return;
                         }
                         "4" => {
-                            *write_recover(&ctrl_kb.active_route) = AppRoute::Harness;
+                            let next = !super::agents::enabled(&ctrl_kb);
+                            *write_recover(&ctrl_kb.active_route) = AppRoute::Chat;
+                            super::agents::show(&ctrl_kb, next);
                             app.refresh_windows();
                             app.stop_propagation();
                             return;

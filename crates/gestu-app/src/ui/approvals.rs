@@ -523,13 +523,13 @@ pub fn render_approve_center(
         .map(|r| (r.id, r.is_forget))
         .collect();
     // Action entries: look up action type and whether each queued request supports
-    // "Allow for session" (e.g. DesktopControl, ShellCommand, HostFileWrite).
+    // "Allow for session" (respecting mandatory one-shot prompts where session consent is disabled).
     let action_meta_by_id: HashMap<u64, (DestructiveActionType, bool)> = ctrl
         .gates
         .action
         .pending_requests()
         .iter()
-        .map(|r| (r.id, (r.action_type, r.action_type.allows_session_consent())))
+        .map(|r| (r.id, (r.action_type, r.allows_session_consent)))
         .collect();
 
     let mut stack = div()

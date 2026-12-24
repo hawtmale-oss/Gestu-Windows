@@ -1066,6 +1066,17 @@ pub enum MemoryCategory {
     Preference,
 }
 
+impl MemoryCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Learning => "learning",
+            Self::Error => "error",
+            Self::Preference => "preference",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryEntry {
@@ -1356,6 +1367,23 @@ pub enum McpTransportType {
     Stdio,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOAuthConfig {
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub authorization_server: Option<String>,
+    #[serde(default)]
+    pub token_endpoint: Option<String>,
+    #[serde(default)]
+    pub registration_endpoint: Option<String>,
+    #[serde(default)]
+    pub redirect_port: Option<u16>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerConfig {
@@ -1379,6 +1407,8 @@ pub struct McpServerConfig {
     pub transport_type: McpTransportType,
     #[serde(default)]
     pub require_write_confirmation: bool,
+    #[serde(default)]
+    pub oauth: Option<McpOAuthConfig>,
 }
 
 impl McpServerConfig {

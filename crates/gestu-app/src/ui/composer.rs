@@ -732,11 +732,11 @@ pub fn turbo_chip_sized(
         argb_to_hsla(palette.on_surface_variant)
     };
     let label = if compact {
-        if on { "Turbo" } else { "Safe" }
+        if on { "Full Access" } else { "Standard" }
     } else if on {
-        "Turbo · On"
+        "Full Access · On"
     } else {
-        "Turbo · Off"
+        "Full Access · Off"
     };
     let base = div()
         .id("composer-turbo-chip")
@@ -1006,14 +1006,14 @@ pub fn header_overflow_button(
             "hdr-ovf-turbo".into(),
             IconName::Zap,
             if full_access {
-                "Turbo / Full Access: On".into()
+                "Full Access: On".into()
             } else {
-                "Turbo / Full Access: Off".into()
+                "Full Access: Off".into()
             },
             Some(if full_access {
-                "Auto-approves tools · click to disable".into()
+                "Auto-approves everything except deleting files · click to disable".into()
             } else {
-                "Run tools without confirmation prompts".into()
+                "Auto-approve all permissions except deleting files".into()
             }),
             full_access,
             false,
@@ -1185,11 +1185,11 @@ pub fn composer_overflow_button(
             "comp-ovf-turbo".into(),
             IconName::Zap,
             if full_access {
-                "Turbo · On (Full Access)".into()
+                "Full Access · On".into()
             } else {
-                "Turbo · Off".into()
+                "Full Access · Off".into()
             },
-            Some("Auto-approve tools without prompts".into()),
+            Some("Auto-approve all permissions except deleting files".into()),
             full_access,
             false,
             palette,

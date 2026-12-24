@@ -1,6 +1,11 @@
-use std::sync::Mutex;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
 
-use crate::db::lock_recover;
+use crate::db::{
+    ConversationStore, MemoryFtsRow, ensure_memory_fts_table, lock_recover,
+    search_memory_fts_on_conn, sync_memory_fts_on_conn,
+};
 use crate::models::{MemoryCategory, MemoryEntry};
 use crate::settings::{
     AppSettings, KEY_AGENT_EVICTED_MEMORIES, KEY_AGENT_MEMORIES, KEY_DAILY_MEMORY_LOG,
@@ -10,10 +15,48 @@ use crate::settings::{
 use gestu_crypto::SettingsBatch;
 
 pub const MAX_MEMORY_ENTRIES: usize = 50;
+pub const MAX_EVICTED_MEMORY_ARCHIVE: usize = 5_000;
+
+enum MemoryFtsBackend {
+    Persistent(Arc<ConversationStore>),
+    InMemory(Mutex<rusqlite::Connection>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankedMemoryHit<T> {
+    pub entry: T,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RankedMemorySearch {
+    pub memories: Vec<RankedMemoryHit<MemoryEntry>>,
+    pub evicted_matches: Vec<RankedMemoryHit<MemoryEntry>>,
+    pub daily_matches: Vec<RankedMemoryHit<DailyMemoryEntry>>,
+}
 
 pub struct MemoryStore {
     settings: AppSettings,
     lock: Mutex<()>,
+    fts: MemoryFtsBackend,
+    last_fts_fingerprint: Mutex<Option<u64>>,
+}
+
+fn new_in_memory_fts() -> Mutex<rusqlite::Connection> {
+    let conn = rusqlite::Connection::open_in_memory()
+        .expect("in-memory SQLite FTS5 connection should open");
+    let _ = ensure_memory_fts_table(&conn);
+    Mutex::new(conn)
+}
+
+fn fingerprint_raw_lists(active: &str, evicted: &str, daily: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    active.hash(&mut hasher);
+    0xffu8.hash(&mut hasher);
+    evicted.hash(&mut hasher);
+    0xfeu8.hash(&mut hasher);
+    daily.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl MemoryStore {
@@ -21,6 +64,17 @@ impl MemoryStore {
         Self {
             settings,
             lock: Mutex::new(()),
+            fts: MemoryFtsBackend::InMemory(new_in_memory_fts()),
+            last_fts_fingerprint: Mutex::new(None),
+        }
+    }
+
+    pub fn with_db(settings: AppSettings, db: Arc<ConversationStore>) -> Self {
+        Self {
+            settings,
+            lock: Mutex::new(()),
+            fts: MemoryFtsBackend::Persistent(db),
+            last_fts_fingerprint: Mutex::new(None),
         }
     }
 
@@ -104,8 +158,8 @@ impl MemoryStore {
             let mut evicted = self.read_evicted();
             evicted.retain(|e| !newly_evicted.iter().any(|n| n.key == e.key));
             evicted.extend(newly_evicted);
-            if evicted.len() > MAX_MEMORY_ENTRIES {
-                let drop_n = evicted.len() - MAX_MEMORY_ENTRIES;
+            if evicted.len() > MAX_EVICTED_MEMORY_ARCHIVE {
+                let drop_n = evicted.len() - MAX_EVICTED_MEMORY_ARCHIVE;
                 evicted.drain(0..drop_n);
             }
             self.write_evicted(&evicted);
@@ -341,6 +395,309 @@ impl MemoryStore {
         if let Ok(json) = serde_json::to_string(list) {
             self.settings.put_string(KEY_AGENT_EVICTED_MEMORIES, &json);
         }
+    }
+
+    fn ensure_fts_synced_with(
+        &self,
+        active_raw: &str,
+        evicted_raw: &str,
+        daily_raw: &str,
+        active: &[MemoryEntry],
+        evicted: &[MemoryEntry],
+        daily: &[DailyMemoryEntry],
+    ) {
+        let fp = fingerprint_raw_lists(active_raw, evicted_raw, daily_raw);
+        if *lock_recover(&self.last_fts_fingerprint) == Some(fp) {
+            return;
+        }
+        let mut rows = Vec::with_capacity(active.len() + evicted.len() + daily.len());
+        for m in active {
+            rows.push(MemoryFtsRow {
+                kind: "active".into(),
+                entry_id: m.key.clone(),
+                key: m.key.clone(),
+                content: m.content.clone(),
+                tags: m.category.as_str().to_string(),
+            });
+        }
+        for m in evicted {
+            rows.push(MemoryFtsRow {
+                kind: "evicted".into(),
+                entry_id: m.key.clone(),
+                key: m.key.clone(),
+                content: m.content.clone(),
+                tags: m.category.as_str().to_string(),
+            });
+        }
+        for d in daily {
+            rows.push(MemoryFtsRow {
+                kind: "daily".into(),
+                entry_id: d.id.clone(),
+                key: d.date.clone(),
+                content: d.content.clone(),
+                tags: d.tags.join(" "),
+            });
+        }
+        let ok = match &self.fts {
+            MemoryFtsBackend::Persistent(db) => db.sync_memory_fts(&rows).is_ok(),
+            MemoryFtsBackend::InMemory(conn) => {
+                let c = lock_recover(conn);
+                sync_memory_fts_on_conn(&c, &rows).is_ok()
+            }
+        };
+        if ok {
+            *lock_recover(&self.last_fts_fingerprint) = Some(fp);
+        }
+    }
+
+    /// Searches active, evicted, and episodic daily memories using SQLite FTS5/BM25 (Porter
+    /// stemming + prefix matching + hit/recency boost), falling back to substring matching when
+    /// FTS returns no hits (e.g., mid-word or symbol queries).
+    pub fn search_ranked(
+        &self,
+        query: &str,
+        include_active: bool,
+        include_evicted: bool,
+        include_daily: bool,
+        days: Option<i32>,
+        limit: usize,
+    ) -> RankedMemorySearch {
+        let _g = lock_recover(&self.lock);
+        let safe_limit = limit.clamp(1, 50);
+        let active_raw = self
+            .settings
+            .get_string(KEY_AGENT_MEMORIES)
+            .unwrap_or_default();
+        let evicted_raw = self
+            .settings
+            .get_string(KEY_AGENT_EVICTED_MEMORIES)
+            .unwrap_or_default();
+        let daily_raw = self
+            .settings
+            .get_string(KEY_DAILY_MEMORY_LOG)
+            .unwrap_or_default();
+
+        let parse_entries = |raw: &str, key: &str| -> Vec<MemoryEntry> {
+            if raw.trim().is_empty() {
+                return Vec::new();
+            }
+            parse_json_or_backup(
+                raw,
+                key,
+                |k| self.settings.get_string(k),
+                |k, v| self.settings.put_string(k, v),
+            )
+        };
+        let parse_daily = |raw: &str| -> Vec<DailyMemoryEntry> {
+            if raw.trim().is_empty() {
+                return Vec::new();
+            }
+            parse_json_or_backup(
+                raw,
+                KEY_DAILY_MEMORY_LOG,
+                |k| self.settings.get_string(k),
+                |k, v| self.settings.put_string(k, v),
+            )
+        };
+
+        let active = parse_entries(&active_raw, KEY_AGENT_MEMORIES);
+        let evicted = parse_entries(&evicted_raw, KEY_AGENT_EVICTED_MEMORIES);
+        let daily_all = parse_daily(&daily_raw);
+
+        // Fast-path: if there are no stored entries in any requested bucket, return immediately
+        // without acquiring the SQLCipher connection lock or running an FTS5 write transaction.
+        let any_requested = (include_active && !active.is_empty())
+            || (include_evicted && !evicted.is_empty())
+            || (include_daily && !daily_all.is_empty());
+        if !any_requested {
+            return RankedMemorySearch::default();
+        }
+
+        let now = now_epoch_ms();
+        let cutoff = days.map(|d| now - i64::from(d.clamp(1, 365)) * MILLIS_PER_DAY);
+        let trimmed = query.trim();
+
+        let mut out = RankedMemorySearch::default();
+        if trimmed.is_empty() {
+            if include_active {
+                let mut sorted = active;
+                sorted.sort_by(|a, b| {
+                    b.hit_count
+                        .cmp(&a.hit_count)
+                        .then_with(|| b.updated_at.cmp(&a.updated_at))
+                });
+                out.memories = sorted
+                    .into_iter()
+                    .take(safe_limit)
+                    .map(|e| {
+                        let s = e.hit_count as f64;
+                        RankedMemoryHit { entry: e, score: s }
+                    })
+                    .collect();
+            }
+            if include_evicted {
+                let mut sorted = evicted;
+                sorted.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                out.evicted_matches = sorted
+                    .into_iter()
+                    .take(safe_limit)
+                    .map(|e| RankedMemoryHit {
+                        entry: e,
+                        score: 0.0,
+                    })
+                    .collect();
+            }
+            if include_daily {
+                out.daily_matches = daily_all
+                    .into_iter()
+                    .rev()
+                    .filter(|d| cutoff.is_none_or(|c| d.timestamp_ms >= c))
+                    .take(safe_limit)
+                    .map(|d| RankedMemoryHit {
+                        entry: d,
+                        score: 0.0,
+                    })
+                    .collect();
+            }
+            return out;
+        }
+
+        // Sync FTS5 index with current active/evicted/daily snapshots (reusing already-parsed lists).
+        self.ensure_fts_synced_with(
+            &active_raw,
+            &evicted_raw,
+            &daily_raw,
+            &active,
+            &evicted,
+            &daily_all,
+        );
+        let fts_hits = match &self.fts {
+            MemoryFtsBackend::Persistent(db) => {
+                db.search_memory_fts(trimmed, (safe_limit * 6).max(60))
+                    .unwrap_or_default()
+            }
+            MemoryFtsBackend::InMemory(conn) => {
+                let c = lock_recover(conn);
+                search_memory_fts_on_conn(&c, trimmed, (safe_limit * 6).max(60))
+                    .unwrap_or_default()
+            }
+        };
+
+        let boost_memory = |bm25_neg: f64, entry: &MemoryEntry| -> f64 {
+            let base = (-bm25_neg).max(0.0);
+            let hit_boost = 1.0 + (entry.hit_count.max(0) as f64).ln_1p() * 0.15;
+            let age_days = ((now - entry.updated_at).max(0) as f64) / (MILLIS_PER_DAY as f64);
+            let recency_boost = 1.0 + 0.1 / (1.0 + age_days / 30.0);
+            base * hit_boost * recency_boost
+        };
+
+        for hit in fts_hits {
+            match hit.kind.as_str() {
+                "active" if include_active => {
+                    if let Some(m) = active.iter().find(|m| m.key == hit.entry_id) {
+                        let score = boost_memory(hit.rank, m);
+                        out.memories.push(RankedMemoryHit {
+                            entry: m.clone(),
+                            score,
+                        });
+                    }
+                }
+                "evicted" if include_evicted => {
+                    if let Some(m) = evicted.iter().find(|m| m.key == hit.entry_id) {
+                        let score = boost_memory(hit.rank, m);
+                        out.evicted_matches.push(RankedMemoryHit {
+                            entry: m.clone(),
+                            score,
+                        });
+                    }
+                }
+                "daily" if include_daily => {
+                    if let Some(d) = daily_all.iter().find(|d| d.id == hit.entry_id)
+                        && cutoff.is_none_or(|c| d.timestamp_ms >= c)
+                    {
+                        let base = (-hit.rank).max(0.0);
+                        let age_days =
+                            ((now - d.timestamp_ms).max(0) as f64) / (MILLIS_PER_DAY as f64);
+                        let score = base * (1.0 + 0.1 / (1.0 + age_days / 30.0));
+                        out.daily_matches.push(RankedMemoryHit {
+                            entry: d.clone(),
+                            score,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Substring fallback if FTS returned nothing for a requested bucket (e.g. symbol/infix queries).
+        let q_lower = trimmed.to_ascii_lowercase();
+        let q_tokens: Vec<&str> = q_lower
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .collect();
+        if include_active && out.memories.is_empty() && !q_tokens.is_empty() {
+            for m in &active {
+                let hay = format!("{} {}", m.key, m.content).to_ascii_lowercase();
+                let matches = q_tokens.iter().filter(|t| hay.contains(**t)).count();
+                if matches > 0 {
+                    out.memories.push(RankedMemoryHit {
+                        entry: m.clone(),
+                        score: matches as f64 + (m.hit_count as f64) * 0.05,
+                    });
+                }
+            }
+        }
+        if include_evicted && out.evicted_matches.is_empty() && !q_tokens.is_empty() {
+            for m in &evicted {
+                let hay = format!("{} {}", m.key, m.content).to_ascii_lowercase();
+                let matches = q_tokens.iter().filter(|t| hay.contains(**t)).count();
+                if matches > 0 {
+                    out.evicted_matches.push(RankedMemoryHit {
+                        entry: m.clone(),
+                        score: matches as f64,
+                    });
+                }
+            }
+        }
+        if include_daily && out.daily_matches.is_empty() && !q_tokens.is_empty() {
+            for d in &daily_all {
+                if cutoff.is_some_and(|c| d.timestamp_ms < c) {
+                    continue;
+                }
+                let hay = format!("{} {} {}", d.date, d.content, d.tags.join(" "))
+                    .to_ascii_lowercase();
+                let matches = q_tokens.iter().filter(|t| hay.contains(**t)).count();
+                if matches > 0 {
+                    out.daily_matches.push(RankedMemoryHit {
+                        entry: d.clone(),
+                        score: matches as f64,
+                    });
+                }
+            }
+        }
+
+        out.memories.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.entry.updated_at.cmp(&a.entry.updated_at))
+        });
+        out.memories.truncate(safe_limit);
+        out.evicted_matches.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.entry.updated_at.cmp(&a.entry.updated_at))
+        });
+        out.evicted_matches.truncate(safe_limit);
+        out.daily_matches.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.entry.timestamp_ms.cmp(&a.entry.timestamp_ms))
+        });
+        out.daily_matches.truncate(safe_limit);
+        out
     }
 }
 
@@ -1492,5 +1849,112 @@ mod tests {
         assert!(log.update_daily_entry("no-such-id", "x").is_none());
         assert!(log.update_daily_entry(&created.id, "   ").is_none());
         assert_eq!(log.get_all()[0].content, "edited daily note");
+    }
+
+    #[test]
+    fn fts5_search_ranked_supports_stemming_evicted_archive_and_punctuation() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let store = MemoryStore::new(settings.clone());
+        let log = DailyMemoryLogStore::new(settings.clone());
+
+        // Seed 65 entries so early ones get evicted beyond MAX_MEMORY_ENTRIES (50).
+        store.store(
+            "early_compiler_note",
+            "User prefers optimizing compiler builds with incremental caching",
+            MemoryCategory::Preference,
+            None,
+        );
+        for i in 0..64 {
+            store.store(
+                &format!("filler_{i}"),
+                &format!("Unrelated filler memory number {i}"),
+                MemoryCategory::General,
+                None,
+            );
+        }
+        assert!(store.get_evicted_memories().len() >= 14);
+        log.append(
+            "Benchmarked optimization runs across Windows workspaces",
+            &["perf".into()],
+            None,
+        );
+
+        // Porter stemmer: "optimized" matches "optimizing" (evicted) and "optimization" (daily).
+        let res = store.search_ranked("optimized", true, true, true, None, 10);
+        assert!(
+            res.evicted_matches
+                .iter()
+                .any(|h| h.entry.key == "early_compiler_note"),
+            "expected evicted memory match via Porter stemmer, got {:?}",
+            res.evicted_matches
+        );
+        assert!(
+            !res.daily_matches.is_empty(),
+            "expected daily match via Porter stemmer"
+        );
+
+        // Punctuation and FTS5 reserved operators must never crash or fail.
+        let tricky = store.search_ranked("compiler AND NOT (\"broken\" OR NEAR:*)", true, true, true, None, 5);
+        assert!(
+            tricky
+                .evicted_matches
+                .iter()
+                .any(|h| h.entry.key == "early_compiler_note")
+        );
+    }
+
+    #[test]
+    fn fts5_search_ranked_works_on_encrypted_sqlcipher_db() {
+        let dir = std::env::temp_dir().join(format!("gestu-fts-sqlcipher-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("conversations.db");
+        let hex_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let db = Arc::new(ConversationStore::open(&db_path, hex_key).expect("open sqlcipher db"));
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let store = MemoryStore::with_db(settings, db.clone());
+        store.store(
+            "rust_target",
+            "Always build Rust workspaces with locked dependencies",
+            MemoryCategory::Preference,
+            None,
+        );
+        let hits = store.search_ranked("building dependency", true, true, false, None, 5);
+        assert!(
+            hits.memories.iter().any(|h| h.entry.key == "rust_target"),
+            "expected encrypted FTS5 hit, got {:?}",
+            hits.memories
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fts5_daily_only_search_does_not_evict_active_memories_from_index() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let store = MemoryStore::new(settings.clone());
+        let log = DailyMemoryLogStore::new(settings);
+        store.store(
+            "deploy_rule",
+            "Always run automated verification before shipping",
+            MemoryCategory::Preference,
+            None,
+        );
+        log.append("Verified deployment pipeline", &["ci".into()], None);
+
+        // First call requests ONLY daily logs.
+        let daily_hits = store.search_ranked("ship", false, false, true, None, 5);
+        assert!(daily_hits.daily_matches.is_empty());
+        let daily_verify = store.search_ranked("verify", false, false, true, None, 5);
+        assert_eq!(daily_verify.daily_matches.len(), 1);
+
+        // Subsequent call requesting active memories must still hit FTS5 (Porter stem "ship" -> "shipping").
+        let active_hits = store.search_ranked("ship", true, true, false, None, 5);
+        assert!(
+            active_hits
+                .memories
+                .iter()
+                .any(|h| h.entry.key == "deploy_rule"),
+            "daily-only search must not drop active memories from FTS5 index; got {:?}",
+            active_hits.memories
+        );
     }
 }

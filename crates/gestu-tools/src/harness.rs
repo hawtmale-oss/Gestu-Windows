@@ -934,6 +934,14 @@ impl FileObservationTracker {
         Ok(())
     }
 
+    pub fn is_observed(&self, path: &Path) -> bool {
+        let key = Self::key_for(path);
+        self.hashes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key)
+    }
+
     pub fn forget(&self, path: &Path) {
         let key = Self::key_for(path);
         self.hashes
@@ -1215,8 +1223,15 @@ pub struct JobOutput {
 struct BackgroundJobEntry {
     id: String,
     command: String,
+    owner_conversation_id: Option<String>,
     pid: Option<u32>,
     child: Arc<Mutex<Option<Child>>>,
+    #[cfg(windows)]
+    sandbox_job: Mutex<Option<crate::win_sandbox::imp::OwnedJob>>,
+    #[cfg(windows)]
+    sandbox_proc: Mutex<Option<crate::win_sandbox::imp::OwnedHandle>>,
+    #[cfg(windows)]
+    _sandbox_ephemeral: Mutex<Option<crate::win_sandbox::imp::EphemeralDir>>,
     running: Arc<AtomicBool>,
     exit_code: Arc<AtomicI32>,
     has_exit_code: Arc<AtomicBool>,
@@ -1230,6 +1245,22 @@ impl BackgroundJobEntry {
         if let Some(mut c) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = c.start_kill();
         }
+        #[cfg(windows)]
+        {
+            if let Some(job) = self
+                .sandbox_job
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                job.terminate_all_pub();
+            }
+            let _ = self
+                .sandbox_proc
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+        }
         self.running.store(false, Ordering::SeqCst);
         for t in self
             .tasks
@@ -1238,6 +1269,14 @@ impl BackgroundJobEntry {
             .drain(..)
         {
             t.abort();
+        }
+    }
+
+    fn visible_to(&self, caller_conv: Option<&str>) -> bool {
+        match (self.owner_conversation_id.as_deref(), caller_conv) {
+            (None, _) => true,
+            (Some(owner), Some(caller)) => owner == caller,
+            (Some(_), None) => false,
         }
     }
 }
@@ -1259,12 +1298,142 @@ impl BackgroundJobRegistry {
         cwd: &Path,
         attach_child_pid: Option<&AttachToJobFn>,
     ) -> Result<JobSummary, String> {
+        self.start_scoped(
+            command,
+            cwd,
+            attach_child_pid,
+            crate::win_sandbox::SandboxMode::Off,
+            false,
+            None,
+        )
+    }
+
+    pub fn start_scoped(
+        &self,
+        command: &str,
+        cwd: &Path,
+        attach_child_pid: Option<&AttachToJobFn>,
+        sandbox_mode: crate::win_sandbox::SandboxMode,
+        allow_network: bool,
+        owner_conversation_id: Option<String>,
+    ) -> Result<JobSummary, String> {
         let trimmed = command.trim();
         if trimmed.is_empty() {
             return Err("Background job command is required".to_string());
         }
         let _ = fs::create_dir_all(cwd);
         let encoded = encode_powershell_utf16le(trimmed);
+
+        #[cfg(windows)]
+        if sandbox_mode != crate::win_sandbox::SandboxMode::Off {
+            let extra_env = std::collections::BTreeMap::new();
+            let spawned = crate::win_sandbox::imp::spawn_sandboxed_powershell(
+                &encoded,
+                cwd,
+                &extra_env,
+                sandbox_mode,
+                allow_network,
+            )?;
+            let (proc_guard, job, out_file, err_file, ephemeral_dir, pid_u32, _) =
+                spawned.into_stdout_stderr_files();
+            if let Some(attach) = attach_child_pid {
+                attach(pid_u32);
+            }
+            let id = format!("job-{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
+            let running = Arc::new(AtomicBool::new(true));
+            let exit_code = Arc::new(AtomicI32::new(0));
+            let has_exit_code = Arc::new(AtomicBool::new(false));
+            let stdout_ring = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_JOB_LOG_LINES)));
+            let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_JOB_LOG_LINES)));
+
+            let mut tasks = Vec::new();
+            let out_ring_c = stdout_ring.clone();
+            tasks.push(tokio::task::spawn_blocking(move || {
+                use std::io::BufRead;
+                let reader = std::io::BufReader::new(out_file);
+                for line in reader.lines().map_while(Result::ok) {
+                    let mut g = out_ring_c.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.len() >= MAX_JOB_LOG_LINES {
+                        g.pop_front();
+                    }
+                    g.push_back(line);
+                }
+            }));
+            let err_ring_c = stderr_ring.clone();
+            tasks.push(tokio::task::spawn_blocking(move || {
+                use std::io::BufRead;
+                let reader = std::io::BufReader::new(err_file);
+                for line in reader.lines().map_while(Result::ok) {
+                    let mut g = err_ring_c.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.len() >= MAX_JOB_LOG_LINES {
+                        g.pop_front();
+                    }
+                    g.push_back(line);
+                }
+            }));
+
+            let entry = Arc::new(BackgroundJobEntry {
+                id: id.clone(),
+                command: trimmed.to_string(),
+                owner_conversation_id,
+                pid: Some(pid_u32),
+                child: Arc::new(Mutex::new(None)),
+                sandbox_job: Mutex::new(Some(job)),
+                sandbox_proc: Mutex::new(Some(proc_guard)),
+                _sandbox_ephemeral: Mutex::new(ephemeral_dir),
+                running: running.clone(),
+                exit_code: exit_code.clone(),
+                has_exit_code: has_exit_code.clone(),
+                stdout: stdout_ring,
+                stderr: stderr_ring,
+                tasks: Mutex::new(tasks),
+            });
+            let weak_entry = Arc::downgrade(&entry);
+            let watcher = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let Some(e) = weak_entry.upgrade() else {
+                        break;
+                    };
+                    if !e.running.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let done = {
+                        let pg = e.sandbox_proc.lock().unwrap_or_else(|er| er.into_inner());
+                        let Some(ph) = pg.as_ref() else {
+                            break;
+                        };
+                        crate::win_sandbox::imp::poll_process_exit(ph.0)
+                    };
+                    if let Some(code) = done {
+                        e.exit_code.store(code, Ordering::SeqCst);
+                        e.has_exit_code.store(true, Ordering::SeqCst);
+                        e.running.store(false, Ordering::SeqCst);
+                        let _ = e.sandbox_proc.lock().unwrap_or_else(|er| er.into_inner()).take();
+                        break;
+                    }
+                }
+            });
+            entry
+                .tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(watcher);
+
+            self.jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.clone(), entry);
+            return Ok(JobSummary {
+                id,
+                command: trimmed.to_string(),
+                pid: Some(pid_u32),
+                running: true,
+                exit_code: None,
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = (sandbox_mode, allow_network);
 
         let mut cmd = Command::new("powershell.exe");
         cmd.args([
@@ -1368,8 +1537,15 @@ impl BackgroundJobRegistry {
         let entry = Arc::new(BackgroundJobEntry {
             id: id.clone(),
             command: trimmed.to_string(),
+            owner_conversation_id,
             pid,
             child: child_arc,
+            #[cfg(windows)]
+            sandbox_job: Mutex::new(None),
+            #[cfg(windows)]
+            sandbox_proc: Mutex::new(None),
+            #[cfg(windows)]
+            _sandbox_ephemeral: Mutex::new(None),
             running,
             exit_code,
             has_exit_code,
@@ -1392,9 +1568,14 @@ impl BackgroundJobRegistry {
     }
 
     pub fn list(&self) -> Vec<JobSummary> {
+        self.list_for(None)
+    }
+
+    pub fn list_for(&self, caller_conv: Option<&str>) -> Vec<JobSummary> {
         let guard = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let mut items: Vec<JobSummary> = guard
             .values()
+            .filter(|j| caller_conv.is_none() || j.visible_to(caller_conv))
             .map(|j| JobSummary {
                 id: j.id.clone(),
                 command: j.command.clone(),
@@ -1411,6 +1592,10 @@ impl BackgroundJobRegistry {
     }
 
     pub fn output(&self, job_id: &str) -> Result<JobOutput, String> {
+        self.output_for(job_id, None)
+    }
+
+    pub fn output_for(&self, job_id: &str, caller_conv: Option<&str>) -> Result<JobOutput, String> {
         let entry = self
             .jobs
             .lock()
@@ -1418,6 +1603,13 @@ impl BackgroundJobRegistry {
             .get(job_id)
             .cloned()
             .ok_or_else(|| format!("Background job '{job_id}' not found"))?;
+        if let Some(caller) = caller_conv
+            && !entry.visible_to(Some(caller))
+        {
+            return Err(format!(
+                "Background job '{job_id}' belongs to a different conversation."
+            ));
+        }
         Ok(JobOutput {
             id: entry.id.clone(),
             running: entry.running.load(Ordering::SeqCst),
@@ -1443,6 +1635,10 @@ impl BackgroundJobRegistry {
     }
 
     pub fn kill(&self, job_id: &str) -> Result<bool, String> {
+        self.kill_for(job_id, None)
+    }
+
+    pub fn kill_for(&self, job_id: &str, caller_conv: Option<&str>) -> Result<bool, String> {
         let entry = self
             .jobs
             .lock()
@@ -1450,6 +1646,13 @@ impl BackgroundJobRegistry {
             .get(job_id)
             .cloned()
             .ok_or_else(|| format!("Background job '{job_id}' not found"))?;
+        if let Some(caller) = caller_conv
+            && !entry.visible_to(Some(caller))
+        {
+            return Err(format!(
+                "Background job '{job_id}' belongs to a different conversation."
+            ));
+        }
         let was_running = entry.running.load(Ordering::SeqCst);
         entry.kill_sync();
         Ok(was_running)

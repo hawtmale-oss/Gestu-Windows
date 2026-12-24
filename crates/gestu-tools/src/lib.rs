@@ -15,18 +15,22 @@ pub mod git;
 pub mod git_tools;
 pub mod harness;
 pub mod hooks;
+pub mod injection;
 pub mod input_watch;
 pub mod lsp;
 pub mod mcp;
 pub mod patch_tool;
+pub mod permission_rules;
 pub mod powershell;
 pub mod progress;
+pub mod ps_ast;
 pub mod registry;
 pub mod scoped_fs;
 pub mod shell_jobs;
 pub mod skills;
 pub mod som;
 pub mod subagent;
+pub mod team;
 pub mod tool_results;
 pub mod tracking;
 pub mod turn;
@@ -51,6 +55,8 @@ pub fn all_builtin_tools() -> Vec<Arc<dyn Tool>> {
     tools.extend(git_tools::git_tools());
     tools.extend(shell_jobs::shell_job_tools());
     tools.extend(subagent::subagent_tools());
+    tools.extend(team::team_tools());
+    tools.extend(mcp::manager::mcp_protocol_tools());
     tools.extend(lsp::lsp_tools());
     tools.extend(skills::skill_tools());
     tools.extend(email::email_tools());
@@ -589,6 +595,7 @@ mod tests {
             ],
             env: BTreeMap::new(),
             cwd: String::new(),
+            oauth: None,
         }]);
 
         let attached_pids = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
@@ -898,6 +905,7 @@ mod tests {
                 args: vec![],
                 env: BTreeMap::new(),
                 cwd: String::new(),
+                oauth: None,
             },
             McpServerConfig {
                 id: "stdio-srv".into(),
@@ -916,6 +924,7 @@ mod tests {
                 ],
                 env: BTreeMap::new(),
                 cwd: String::new(),
+                oauth: None,
             },
         ]);
 
@@ -1114,6 +1123,8 @@ mod tests {
             id: "mcp_demo_dump".into(),
             server_name: "Demo".into(),
             require_confirmation: false,
+            read_only_hint: false,
+            destructive_hint: false,
             schema: gestu_llm::stream::ToolSchema {
                 name: "mcp_demo_dump".into(),
                 description: "Dumps large output".into(),
@@ -1138,7 +1149,8 @@ mod tests {
             preview["preview"].as_str().unwrap().chars().count()
         );
         let stored = reg.result_store().get(id).unwrap();
-        assert_eq!(stored.content, big);
+        assert!(stored.content.starts_with("--- BEGIN UNTRUSTED MCP_DEMO_DUMP ["));
+        assert!(stored.content.contains(&big));
         assert!(reg.result_store().get(&format!("../{id}")).is_none());
 
         // Page with offset + length via read_result
@@ -1153,7 +1165,7 @@ mod tests {
         assert_eq!(chunk["next_offset"], 17000);
         assert_eq!(
             chunk["content"],
-            big.chars().skip(16000).take(1000).collect::<String>()
+            stored.content.chars().skip(16000).take(1000).collect::<String>()
         );
 
         // Grep via read_result
@@ -1167,7 +1179,9 @@ mod tests {
         assert!(
             grepped
                 .content
-                .contains("599: line-0599: payload-token-599")
+                .contains("600: line-0599: payload-token-599"),
+            "unexpected grep output: {}",
+            grepped.content
         );
         for bad in [
             json!({"id":id, "length":1, "limit":2}),
@@ -1240,6 +1254,8 @@ mod tests {
                 id: name.clone(),
                 server_name: "GitHub".into(),
                 require_confirmation: false,
+                read_only_hint: false,
+                destructive_hint: false,
                 schema: gestu_llm::stream::ToolSchema {
                     name,
                     description: format!("Tool #{i} description"),
@@ -2362,6 +2378,8 @@ mod tests {
                 id: "mcp_demo_read".into(),
                 server_name: "Demo".into(),
                 require_confirmation: false,
+                read_only_hint: false,
+                destructive_hint: false,
                 schema: gestu_llm::stream::ToolSchema {
                     name: "mcp_demo_read".into(),
                     description: "Read-only MCP tool".into(),
@@ -2374,6 +2392,8 @@ mod tests {
                 id: "mcp_demo_write".into(),
                 server_name: "Demo".into(),
                 require_confirmation: true,
+                read_only_hint: false,
+                destructive_hint: false,
                 schema: gestu_llm::stream::ToolSchema {
                     name: "mcp_demo_write".into(),
                     description: "Side-effecting MCP tool".into(),

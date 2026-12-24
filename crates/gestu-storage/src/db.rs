@@ -64,10 +64,129 @@ pub(crate) fn write_recover<T>(r: &std::sync::RwLock<T>) -> std::sync::RwLockWri
     }
 }
 
-/// Encrypted SQLCipher 4 conversation store matching `conversation.sq` schema (`user_version = 5`).
+/// Encrypted SQLCipher 4 conversation store matching `conversation.sq` schema (`user_version = 7`).
 pub struct ConversationStore {
     pub(crate) conn: Mutex<Connection>,
     path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemoryFtsRow {
+    pub kind: String,
+    pub entry_id: String,
+    pub key: String,
+    pub content: String,
+    pub tags: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemoryFtsHit {
+    pub kind: String,
+    pub entry_id: String,
+    pub rank: f64,
+}
+
+/// Converts arbitrary natural-language input into a safe SQLite FTS5 prefix-OR query.
+/// Strips punctuation and FTS5 reserved operators (`AND`, `OR`, `NOT`, `NEAR`) so user text
+/// can never trigger an FTS5 syntax error.
+pub fn sanitize_fts5_query(raw: &str) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            current.push(ch);
+        } else if !current.is_empty() {
+            let tok = std::mem::take(&mut current);
+            let lower = tok.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "and" | "or" | "not" | "near")
+                && !tokens.iter().any(|t| t.eq_ignore_ascii_case(&tok))
+            {
+                tokens.push(tok);
+                if tokens.len() >= 16 {
+                    break;
+                }
+            }
+        }
+    }
+    if !current.is_empty() && tokens.len() < 16 {
+        let lower = current.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "and" | "or" | "not" | "near")
+            && !tokens.iter().any(|t| t.eq_ignore_ascii_case(&current))
+        {
+            tokens.push(current);
+        }
+    }
+    tokens
+        .into_iter()
+        .map(|tok| format!("\"{}\"*", tok.replace('"', "")))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+pub fn ensure_memory_fts_table(conn: &Connection) -> Result<(), DbError> {
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+            kind UNINDEXED,
+            entry_id UNINDEXED,
+            key,
+            content,
+            tags,
+            tokenize = 'porter unicode61'
+        );",
+    )?;
+    Ok(())
+}
+
+pub fn sync_memory_fts_on_conn(conn: &Connection, rows: &[MemoryFtsRow]) -> Result<(), DbError> {
+    ensure_memory_fts_table(conn)?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM memory_fts", [])?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO memory_fts (kind, entry_id, key, content, tags) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for row in rows {
+            stmt.execute(params![
+                row.kind,
+                row.entry_id,
+                row.key,
+                row.content,
+                row.tags
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn search_memory_fts_on_conn(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<MemoryFtsHit>, DbError> {
+    let fts_query = sanitize_fts5_query(query);
+    if fts_query.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT kind, entry_id, bm25(memory_fts, 0.0, 0.0, 2.0, 1.0, 1.5) AS score
+         FROM memory_fts
+         WHERE memory_fts MATCH ?1
+         ORDER BY score ASC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![fts_query, limit as i64], |row| {
+        Ok(MemoryFtsHit {
+            kind: row.get(0)?,
+            entry_id: row.get(1)?,
+            rank: row.get(2)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
 }
 
 impl ConversationStore {
@@ -98,6 +217,20 @@ impl ConversationStore {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn sync_memory_fts(&self, rows: &[MemoryFtsRow]) -> Result<(), DbError> {
+        let conn = lock_recover(&self.conn);
+        sync_memory_fts_on_conn(&conn, rows)
+    }
+
+    pub fn search_memory_fts(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryFtsHit>, DbError> {
+        let conn = lock_recover(&self.conn);
+        search_memory_fts_on_conn(&conn, query, limit)
     }
 
     pub fn list_conversations(&self) -> Result<Vec<Conversation>, DbError> {
@@ -773,7 +906,9 @@ fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
          CREATE INDEX IF NOT EXISTS idx_conversationEntity_workTaskId ON conversationEntity (workTaskId);",
     )?;
 
-    conn.execute_batch("PRAGMA user_version = 6;")?;
+    ensure_memory_fts_table(conn)?;
+
+    conn.execute_batch("PRAGMA user_version = 7;")?;
     Ok(())
 }
 

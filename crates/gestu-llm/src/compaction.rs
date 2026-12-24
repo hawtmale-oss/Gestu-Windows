@@ -697,6 +697,15 @@ impl CompactionCheckpoint {
     }
 }
 
+/// Input payload for upgrading a deterministic Stage-2 compaction summary into a structured
+/// 4-section LLM summary while bounding transcript size so summarization never overflows.
+#[derive(Debug, Clone)]
+pub struct CompactionSummaryInput {
+    pub dropped_transcript: String,
+    pub prior_summary: Option<String>,
+    pub max_summary_chars: usize,
+}
+
 /// Result of running context budgeting & compaction before an LLM request.
 #[derive(Debug, Clone)]
 pub struct CompactionResult {
@@ -708,6 +717,97 @@ pub struct CompactionResult {
     pub dropped_messages: usize,
     pub compacted: bool,
     pub checkpoint: Option<CompactionCheckpoint>,
+    pub llm_summary_input: Option<CompactionSummaryInput>,
+}
+
+/// Returns true for Claude models that support a 1M-token context window.
+pub fn is_claude_1m_model(base_model: &str) -> bool {
+    let m = base_model.trim().to_ascii_lowercase();
+    let base = m.rsplit('/').next().unwrap_or(&m);
+    if base.contains("haiku") || base.starts_with("claude-3") {
+        return false;
+    }
+    base.starts_with("claude-sonnet-4")
+        || base.starts_with("claude-opus-4-6")
+        || base.starts_with("claude-opus-4.6")
+        || base.starts_with("claude-opus-4-7")
+        || base.starts_with("claude-opus-4.7")
+        || base.starts_with("claude-sonnet-5")
+        || base.starts_with("claude-opus-5")
+        || base.starts_with("claude-fable")
+}
+
+/// Builds the 4-section structured LLM compaction prompt mirroring Android/Apple's anti-amnesia
+/// checkpoint schema, tuned for both general chat and coding workspaces.
+pub fn build_structured_compaction_prompt(input: &CompactionSummaryInput) -> String {
+    let max_chars = input.max_summary_chars.max(400);
+    let mut prompt = format!(
+        "Summarize the earlier conversation into a concise, high-signal checkpoint (maximum {max_chars} characters) so work can continue seamlessly without losing exact state.\n\
+         Preserve exact file paths, symbol names, git branches, commands run, test outcomes, IDs, numbers, and errors.\n\
+         Do NOT fabricate anything that is not in the transcript.\n\
+         Use EXACTLY these four Markdown sections:\n\n\
+         ## Active Facts, Goals & Workspace State\n\
+         ## Superseded / Cancelled Decisions\n\
+         ## Open Tasks, IDs, Paths & Numbers\n\
+         ## Pending Follow-Ups & Next Steps\n\n"
+    );
+    if let Some(prior) = input
+        .prior_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        prompt.push_str("Prior checkpoint to fold in and update (supersede outdated items):\n");
+        prompt.push_str(prior);
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str("Earlier conversation transcript to summarize:\n");
+    prompt.push_str(&input.dropped_transcript);
+    prompt
+}
+
+/// Replaces the deterministic Stage-2 summary in `result.messages[0]` and
+/// `result.checkpoint.summary_message` with an upgraded LLM summary while preserving the stable
+/// `compaction-*` ID, `status_note = true`, and `timestamp_epoch_ms = 0` KV-cache invariants.
+pub fn apply_upgraded_summary(result: &mut CompactionResult, llm_summary: String) {
+    let trimmed = llm_summary.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let max_chars = result
+        .llm_summary_input
+        .as_ref()
+        .map(|i| i.max_summary_chars)
+        .unwrap_or(7_800);
+    let header = "[Earlier conversation compacted — structured checkpoint]\n";
+    let body = ToolResultPruner::prune_str(trimmed, max_chars.saturating_sub(header.len()));
+    let formatted = format!("{header}{body}");
+
+    if let Some(first) = result.messages.first_mut()
+        && is_compaction_summary_message(first)
+    {
+        first.parts = vec![MessagePart::Text(formatted.clone())];
+        first.timestamp_epoch_ms = 0;
+        first.status_note = true;
+    } else {
+        return;
+    }
+
+    if let Some(cp) = result.checkpoint.as_mut()
+        && let Some(sum_msg) = cp.summary_message.as_mut()
+    {
+        sum_msg.parts = vec![MessagePart::Text(formatted)];
+        sum_msg.timestamp_epoch_ms = 0;
+        sum_msg.status_note = true;
+    }
+
+    let prompt_tokens = result
+        .system_prompt
+        .as_deref()
+        .map(|p| PromptBudgetArbitrator::estimate_tokens(p, false))
+        .unwrap_or(0);
+    result.estimated_tokens_after =
+        prompt_tokens + PromptBudgetArbitrator::estimate_history_tokens(&result.messages);
 }
 
 /// Arbitrates prompt context budgets across on-device (local GGUF) and remote providers,
@@ -923,6 +1023,8 @@ impl PromptBudgetArbitrator {
             || base.starts_with("jamba")
         {
             256_000
+        } else if is_claude_1m_model(base) {
+            1_000_000
         } else if base.contains("claude")
             || service.id == "anthropic"
             || base.starts_with("glm-5")
@@ -1013,6 +1115,7 @@ impl PromptBudgetArbitrator {
                 dropped_messages: 0,
                 compacted: false,
                 checkpoint: None,
+                llm_summary_input: None,
             };
         }
 
@@ -1072,15 +1175,18 @@ impl PromptBudgetArbitrator {
                 dropped_messages: 0,
                 compacted: pruned_count > 0,
                 checkpoint: stage1_checkpoint,
+                llm_summary_input: None,
             };
         }
 
-        // Stage 2: compact older exchanges into a concise deterministic summary while retaining
+        // Stage 2: compact older exchanges into a concise summary (deterministic fallback, plus
+        // optional structured 4-section LLM upgrade performed by `ChatTurnEngine`) while retaining
         // recent user exchanges intact (never splitting tool call/result pairs).
         let history_budget = retention_target.saturating_sub(overhead_tokens);
         let mut working = pruned_msgs;
         let mut dropped_messages = 0usize;
         let mut stage2_checkpoint: Option<CompactionCheckpoint> = None;
+        let mut llm_summary_input: Option<CompactionSummaryInput> = None;
 
         let compacted_turns = {
             let segments = split_into_user_segments(&working);
@@ -1112,9 +1218,14 @@ impl PromptBudgetArbitrator {
                         .collect();
                     dropped_messages = dropped_slice.len();
 
+                    let summary_token_cap = if !is_local && context_window >= 64_000 {
+                        2_600
+                    } else {
+                        1_000
+                    };
                     let remaining_for_summary_chars = history_budget
                         .saturating_sub(kept_tokens)
-                        .min(1_000)
+                        .min(summary_token_cap)
                         .saturating_mul(3);
                     let mut final_messages = Vec::with_capacity(
                         1 + kept_segments.iter().map(|s| s.len()).sum::<usize>(),
@@ -1124,6 +1235,11 @@ impl PromptBudgetArbitrator {
                         let summary_text = build_deterministic_compaction_summary(
                             &dropped_slice,
                             remaining_for_summary_chars,
+                        );
+                        llm_summary_input = build_compaction_summary_input(
+                            &dropped_slice,
+                            remaining_for_summary_chars,
+                            context_window,
                         );
                         let summary_msg = ChatMessage {
                             id: format!("compaction-{}", Uuid::new_v4()),
@@ -1214,6 +1330,7 @@ impl PromptBudgetArbitrator {
             dropped_messages,
             compacted,
             checkpoint: stage2_checkpoint.or(stage1_checkpoint),
+            llm_summary_input,
         }
     }
 
@@ -1268,6 +1385,7 @@ impl PromptBudgetArbitrator {
         let mut dropped_messages = 0usize;
         let mut after_total = overhead_tokens + Self::estimate_history_tokens(&working);
         let mut overflow_checkpoint: Option<CompactionCheckpoint> = None;
+        let mut llm_summary_input: Option<CompactionSummaryInput> = None;
 
         // 3. If still above target and multiple user turns exist, keep only the latest exchange
         //    plus a compact digest of earlier turns.
@@ -1279,12 +1397,15 @@ impl PromptBudgetArbitrator {
                     .flat_map(|s| s.iter())
                     .collect();
                 dropped_messages += dropped_slice.len();
-                let summary_chars = (history_budget / 4).min(200).saturating_mul(3);
+                let summary_token_cap = if window >= 64_000 { 1_000 } else { 200 };
+                let summary_chars = (history_budget / 4).min(summary_token_cap).saturating_mul(3);
                 let mut rebuilt = Vec::new();
                 let mut built_summary: Option<ChatMessage> = None;
                 if summary_chars >= 120 {
                     let summary_text =
                         build_deterministic_compaction_summary(&dropped_slice, summary_chars);
+                    llm_summary_input =
+                        build_compaction_summary_input(&dropped_slice, summary_chars, window);
                     let summary_msg = ChatMessage {
                         id: format!("compaction-overflow-{}", Uuid::new_v4()),
                         role: ChatRole::User,
@@ -1382,6 +1503,7 @@ impl PromptBudgetArbitrator {
             dropped_messages,
             compacted,
             checkpoint: overflow_checkpoint,
+            llm_summary_input,
         }
     }
 }
@@ -1657,6 +1779,83 @@ fn build_deterministic_compaction_summary(dropped: &[&ChatMessage], max_chars: u
     }
     let joined = lines.join("\n");
     ToolResultPruner::prune_str(&joined, max_chars)
+}
+
+fn build_compaction_summary_input(
+    dropped: &[&ChatMessage],
+    max_summary_chars: usize,
+    context_window: usize,
+) -> Option<CompactionSummaryInput> {
+    if dropped.is_empty() || max_summary_chars < 240 {
+        return None;
+    }
+    let transcript_cap = (context_window / 2).saturating_mul(3).min(48_000).max(2_000);
+    let mut prior_summary: Option<String> = None;
+    let mut lines = Vec::with_capacity(dropped.len());
+    for msg in dropped {
+        if is_compaction_summary_message(msg) {
+            let t = msg.text();
+            if !t.trim().is_empty() {
+                prior_summary = Some(ToolResultPruner::prune_str(t.trim(), 8_000));
+            }
+            continue;
+        }
+        match msg.role {
+            ChatRole::User => {
+                let text = msg.text();
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    lines.push(format!(
+                        "USER: {}",
+                        ToolResultPruner::prune_str(trimmed, 2_400)
+                    ));
+                }
+            }
+            ChatRole::Assistant => {
+                let text = msg.text();
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    lines.push(format!(
+                        "ASSISTANT: {}",
+                        ToolResultPruner::prune_str(trimmed, 2_400)
+                    ));
+                }
+                for part in &msg.parts {
+                    if let MessagePart::ToolCall {
+                        name, arguments, ..
+                    } = part
+                    {
+                        lines.push(format!(
+                            "TOOL_CALL {name}({})",
+                            ToolResultPruner::prune_str(arguments.trim(), 320)
+                        ));
+                    }
+                }
+            }
+            ChatRole::Tool => {
+                if let Some((_, tool_name, content, _)) = msg.tool_result() {
+                    let label = tool_name.as_deref().unwrap_or("tool");
+                    lines.push(format!(
+                        "TOOL_RESULT {label}: {}",
+                        ToolResultPruner::prune_str(
+                            content.trim(),
+                            COMPACTION_TRANSCRIPT_TOOL_MAX_CHARS,
+                        )
+                    ));
+                }
+            }
+        }
+    }
+    if lines.is_empty() && prior_summary.is_none() {
+        return None;
+    }
+    let joined = lines.join("\n");
+    let dropped_transcript = ToolResultPruner::prune_str(&joined, transcript_cap);
+    Some(CompactionSummaryInput {
+        dropped_transcript,
+        prior_summary,
+        max_summary_chars,
+    })
 }
 
 #[cfg(test)]

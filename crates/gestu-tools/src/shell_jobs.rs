@@ -87,6 +87,24 @@ impl Tool for BgStartTool {
             else {
                 return json!({ "success": false, "error": "command is required" });
             };
+            if crate::powershell::detect_blocked_gui_automation_command(command).is_some() {
+                return json!({
+                    "success": false,
+                    "blocked_gui_automation": true,
+                    "error": "PowerShell GUI automation scripts are blocked in bg_start. Use desktop_* tools instead.",
+                });
+            }
+            let ps_analysis = crate::ps_ast::analyze_powershell(command);
+            if ps_analysis.risk == crate::ps_ast::PsRisk::Blocked {
+                return json!({
+                    "success": false,
+                    "blocked_static_analysis": true,
+                    "error": format!("Blocked by PowerShell static analysis: {}", ps_analysis.reasons.join("; ")),
+                });
+            }
+            let is_file_deletion = ps_analysis.is_file_deletion();
+            let force_mandatory = ps_analysis.risk == crate::ps_ast::PsRisk::Dangerous;
+
             let run_cwd = match resolve_shell_cwd(
                 &ctx.workspace_dir,
                 args.get("cwd").and_then(|v| v.as_str()),
@@ -94,7 +112,61 @@ impl Tool for BgStartTool {
                 Ok(p) => p,
                 Err(e) => return json!({ "success": false, "error": e }),
             };
-            if !ctx.unattended
+            if is_file_deletion {
+                if ctx.unattended && force_mandatory {
+                    return json!({
+                        "success": false,
+                        "blocked_static_analysis": true,
+                        "error": format!("Blocked unattended dangerous bg_start command: {}", ps_analysis.reasons.join("; ")),
+                    });
+                }
+                if !ctx.unattended
+                    && let Some(gates) = &ctx.gates
+                    && !gates
+                        .action
+                        .confirm_action_mandatory(
+                            DestructiveActionType::HostFileDelete,
+                            "Delete files via background PowerShell",
+                            command.chars().take(120).collect::<String>(),
+                            vec![
+                                ("Command".into(), command.to_string()),
+                                ("Workspace".into(), run_cwd.display().to_string()),
+                            ],
+                            "",
+                            ctx.conversation_id.clone(),
+                        )
+                        .await
+                {
+                    return json!({ "success": false, "error": "User declined bg_start." });
+                }
+            } else if force_mandatory {
+                if ctx.unattended {
+                    return json!({
+                        "success": false,
+                        "blocked_static_analysis": true,
+                        "error": format!("Blocked unattended dangerous bg_start command: {}", ps_analysis.reasons.join("; ")),
+                    });
+                }
+                if let Some(gates) = &ctx.gates
+                    && !gates
+                        .action
+                        .confirm_action_mandatory(
+                            DestructiveActionType::ShellCommand,
+                            "Dangerous background PowerShell command",
+                            command.chars().take(120).collect::<String>(),
+                            vec![
+                                ("Command".into(), command.to_string()),
+                                ("Risk reasons".into(), ps_analysis.reasons.join("; ")),
+                                ("Workspace".into(), run_cwd.display().to_string()),
+                            ],
+                            "",
+                            ctx.conversation_id.clone(),
+                        )
+                        .await
+                {
+                    return json!({ "success": false, "error": "User declined bg_start." });
+                }
+            } else if !ctx.unattended
                 && let Some(gates) = &ctx.gates
                 && !gates
                     .action
@@ -113,13 +185,38 @@ impl Tool for BgStartTool {
             {
                 return json!({ "success": false, "error": "User declined bg_start." });
             }
+            if !ctx.still_allowed(self) {
+                return json!({ "success": false, "error": "bg_start was disabled or policy changed during approval." });
+            }
+            let is_readonly_subagent = ctx.subagent_mode.as_deref() == Some("readonly");
+            let sandbox_mode = if is_readonly_subagent {
+                crate::win_sandbox::SandboxMode::ReadOnly
+            } else {
+                crate::win_sandbox::resolve_effective_sandbox_mode(
+                    &ctx.settings.shell_sandbox_mode(),
+                    crate::gates::is_effective_full_access(&ctx.settings),
+                    false,
+                    args.get("sandbox").and_then(|v| v.as_str()),
+                )
+            };
+            let allow_network = if is_readonly_subagent {
+                false
+            } else {
+                args.get("allow_network")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            };
             let utf8_cmd = format!(
                 "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n{command}"
             );
-            match self
-                .jobs
-                .start(&utf8_cmd, &run_cwd, ctx.attach_child_pid.as_ref())
-            {
+            match self.jobs.start_scoped(
+                &utf8_cmd,
+                &run_cwd,
+                ctx.attach_child_pid.as_ref(),
+                sandbox_mode,
+                allow_network,
+                ctx.conversation_id.clone(),
+            ) {
                 Ok(summary) => json!({
                     "success": true,
                     "job_id": summary.id,
@@ -170,7 +267,7 @@ impl Tool for BgOutputTool {
     fn execute<'a>(
         &'a self,
         args: Value,
-        _ctx: &'a ToolContext,
+        ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let Some(job_id) = args
@@ -194,7 +291,7 @@ impl Tool for BgOutputTool {
             if wait_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             }
-            match self.jobs.output(job_id) {
+            match self.jobs.output_for(job_id, ctx.conversation_id.as_deref()) {
                 Ok(out) => {
                     let stdout_tail = if out.stdout.len() > tail_lines {
                         &out.stdout[out.stdout.len() - tail_lines..]
@@ -256,7 +353,7 @@ impl Tool for BgStopTool {
     fn execute<'a>(
         &'a self,
         args: Value,
-        _ctx: &'a ToolContext,
+        ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let Some(job_id) = args
@@ -267,7 +364,7 @@ impl Tool for BgStopTool {
             else {
                 return json!({ "success": false, "error": "job_id is required" });
             };
-            match self.jobs.kill(job_id) {
+            match self.jobs.kill_for(job_id, ctx.conversation_id.as_deref()) {
                 Ok(was_running) => json!({
                     "success": true,
                     "job_id": job_id,
@@ -309,10 +406,10 @@ impl Tool for BgListTool {
     fn execute<'a>(
         &'a self,
         _args: Value,
-        _ctx: &'a ToolContext,
+        ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let list = self.jobs.list();
+            let list = self.jobs.list_for(ctx.conversation_id.as_deref());
             json!({
                 "success": true,
                 "count": list.len(),

@@ -61,8 +61,9 @@ pub struct ChatCallbacks {
     pub on_open_file_context_menu: FileContextMenuCallback,
     /// The transcript's scroll position, kept across frames so the view can follow a reply.
     pub transcript_scroll: gpui_kit::ScrollHandle,
-    /// `(conversation id, message count)` at the last frame, to jump down on send or switch.
-    pub scroll_memo: std::rc::Rc<std::cell::RefCell<(String, usize, bool)>>,
+    /// `(conversation id, message count, was_near_bottom, prev_scroll_y)` at the last frame,
+    /// to jump down on send/switch and immediately detect user upward scrolling.
+    pub scroll_memo: std::rc::Rc<std::cell::RefCell<(String, usize, bool, f32)>>,
     /// Whether the transcript follows the newest text (the follow-lock).
     pub follow_lock: std::rc::Rc<std::cell::Cell<bool>>,
     /// Maximum tail messages currently rendered in this conversation (starts at 60; expands on click).
@@ -234,7 +235,7 @@ pub fn render_chat(
 ) -> impl IntoElement {
     let messages = Arc::clone(&*read_recover(&ctrl.chat_messages));
     let total_privacy = ctrl.settings.total_privacy_mode();
-    let full_access = ctrl.settings.is_full_access_mode();
+    let full_access = ctrl.is_full_access_effective();
     let memory_writes_enabled = ctrl.settings.is_memory_writes_enabled();
     let memory_master_enabled = ctrl.settings.is_memory_enabled();
     let dry_run = ctrl.settings.dry_run_mode();
@@ -259,7 +260,7 @@ pub fn render_chat(
     };
     let agents_visible = workspace_width == 0. && super::agents::visible(ctrl, win_width_px);
     let drawer = if agents_visible && super::agents::docked(win_width_px) {
-        super::agents::WIDTH
+        super::agents::panel_width(ctrl, win_width_px)
     } else if today_drawer_open && win_width_px >= 1180. {
         360.
     } else {
@@ -458,7 +459,6 @@ pub fn render_chat(
     let soul_req = ctrl.gates.soul.current_pending();
 
     let ctrl_theme = ctrl.clone();
-    let ctrl_full_access = ctrl.clone();
     let ctrl_dry_run = ctrl.clone();
     let ctrl_today_top = ctrl.clone();
     let ctrl_attach = ctrl.clone();
@@ -495,10 +495,13 @@ pub fn render_chat(
     let transcript_scroll = callbacks.transcript_scroll.clone();
     let follow_lock = callbacks.follow_lock.clone();
     let transcript_window = callbacks.transcript_window.clone();
-    let near_bottom = {
+    let (near_bottom, cur_scroll_y, max_scroll_y) = {
         let off = transcript_scroll.offset();
         let max = transcript_scroll.max_offset();
-        max.y <= px(1.0) || (-off.y) >= max.y - px(72.0)
+        let cur_y = f32::from(-off.y).max(0.0);
+        let max_y = f32::from(max.y).max(0.0);
+        let near = max.y <= px(1.0) || (-off.y) >= max.y - px(72.0);
+        (near, cur_y, max_y)
     };
     {
         let conv_id = read_recover(&ctrl.current_conversation_id).clone();
@@ -508,24 +511,34 @@ pub fn render_chat(
         let user_sent = grew && messages.last().is_some_and(|m| m.role == ChatRole::User);
         if switched {
             transcript_window.set(DEFAULT_TRANSCRIPT_WINDOW);
-            follow_lock.set(true);
-            transcript_scroll.scroll_to_bottom();
-        } else if user_sent {
-            follow_lock.set(true);
-            transcript_scroll.scroll_to_bottom();
-        } else if follow_lock.get() {
-            // Scroll down BEFORE testing `!near_bottom` when new messages/stream chunks arrive,
-            // otherwise the newly increased `max.y` falsely unlocks follow_lock right as an answer lands!
-            if is_streaming || grew {
-                transcript_scroll.scroll_to_bottom();
-            } else if !near_bottom && memo.2 {
-                follow_lock.set(false);
-            }
-        } else if grew && near_bottom {
-            follow_lock.set(true);
+        }
+        let (next_lock, should_scroll_bottom) = update_follow_lock_state(
+            switched,
+            user_sent,
+            is_streaming,
+            grew,
+            near_bottom,
+            memo.2,
+            cur_scroll_y,
+            memo.3,
+            max_scroll_y,
+            follow_lock.get(),
+        );
+        follow_lock.set(next_lock);
+        if should_scroll_bottom {
             transcript_scroll.scroll_to_bottom();
         }
-        *memo = (conv_id, messages.len(), near_bottom || is_streaming || grew);
+        let next_scroll_y = if should_scroll_bottom {
+            cur_scroll_y.max(max_scroll_y)
+        } else {
+            cur_scroll_y
+        };
+        *memo = (
+            conv_id,
+            messages.len(),
+            near_bottom || (next_lock && (is_streaming || grew)),
+            next_scroll_y,
+        );
     }
 
     // Window very long threads (e.g. 2,500+ messages) to the newest N entries so GPUI layout &
@@ -1730,53 +1743,6 @@ pub fn render_chat(
                                             ),
                                     )
                                 })
-                                .when(full_access && resp.header_show_status_pills, |el| {
-                                    let danger_fg = embossed_foreground(
-                                        EmbossedVariant::Danger,
-                                        palette,
-                                        false,
-                                    );
-                                    let led_col = lighten_argb(palette.error, 0.72);
-                                    let pill_base = div()
-                                        .id("header-full-access-pill")
-                                        .flex_shrink_0()
-                                        .h(px(28.0))
-                                        .px(px(10.0))
-                                        .rounded(px(GestuRadius::PILL))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .on_click(move |_, _, cx| {
-                                            ctrl_full_access.disable_full_access();
-                                            cx.refresh_windows();
-                                        })
-                                        .child(
-                                            div()
-                                                .w(px(6.5))
-                                                .h(px(6.5))
-                                                .rounded(px(GestuRadius::PILL))
-                                                .bg(argb_to_hsla(led_col))
-                                                .shadow(vec![
-                                                    BoxShadow::new(
-                                                        px(0.0),
-                                                        px(0.0),
-                                                        argb_alpha(led_col, 0.85),
-                                                    )
-                                                    .blur_radius(px(5.0)),
-                                                ]),
-                                        )
-                                        .child("Full Access")
-                                        .child(icon(IconName::X, px(11.5), danger_fg));
-                                    el.child(style_embossed_surface(
-                                        pill_base,
-                                        EmbossedVariant::Danger,
-                                        palette,
-                                        false,
-                                    ))
-                                })
                                 .when(
                                     !memory_writes_enabled
                                         && memory_master_enabled
@@ -2026,7 +1992,7 @@ pub fn render_chat(
             let g_session = ctrl.gates.action.clone();
             let g_deny = ctrl.gates.action.clone();
             let req_id = req.id;
-            let allow_session_pill = req.action_type.allows_session_consent().then(|| {
+            let allow_session_pill = req.allows_session_consent.then(|| {
                 embossed_button(
                     SharedString::from("gate-action-allow-session"),
                     "Allow for session",
@@ -2233,6 +2199,16 @@ pub fn render_chat(
                     .overflow_y_scroll()
                     .track_scroll(&transcript_scroll)
                     .vertical_scrollbar(&transcript_scroll)
+                    .on_scroll({
+                        let fl = follow_lock.clone();
+                        move |ev, window, cx| {
+                            let dy = f32::from(ev.delta.pixel_delta(window.line_height()).y);
+                            if dy > 0.0 && fl.get() {
+                                fl.set(false);
+                                cx.refresh_windows();
+                            }
+                        }
+                    })
                     .child(
                         div()
                             .w_full()
@@ -2855,8 +2831,28 @@ pub fn render_chat(
                                                 .unwrap_or_default();
                                             let kill_id = sub.agent_id.clone();
                                             let kill_ctrl = ctrl.clone();
+                                            let inspect_id = sub.agent_id.clone();
+                                            let inspect_ctrl = ctrl.clone();
+                                            let inspect_conv = read_recover(&ctrl.current_conversation_id).clone();
                                             div()
+                                                .id(SharedString::from(format!(
+                                                    "subagent-row-{}",
+                                                    sub.agent_id
+                                                )))
+                                                .cursor_pointer()
                                                 .w_full()
+                                                .px(px(6.0))
+                                                .py(px(4.0))
+                                                .rounded(px(GestuRadius::SMALL))
+                                                .hover(|s| s.bg(argb_alpha(palette.primary, 0.12)))
+                                                .on_click(move |_, _, app| {
+                                                    super::agents::open_for_agent(
+                                                        &inspect_ctrl,
+                                                        &inspect_conv,
+                                                        &inspect_id,
+                                                    );
+                                                    app.refresh_windows();
+                                                })
                                                 .flex()
                                                 .flex_row()
                                                 .flex_wrap()
@@ -5482,6 +5478,46 @@ fn msg_icon_action_btn(
     style_embossed_surface(base, EmbossedVariant::Ghost, palette, false)
 }
 
+/// Computes the updated `(follow_lock, should_scroll_to_bottom)` state for the chat transcript.
+/// Any upward scroll (`cur_scroll_y + 4.0 < prev_scroll_y` while not clamped at the bottom)
+/// immediately disables follow-lock even during streaming so scroll lock never fights the user.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_follow_lock_state(
+    switched: bool,
+    user_sent: bool,
+    is_streaming: bool,
+    grew: bool,
+    near_bottom: bool,
+    was_near_bottom: bool,
+    cur_scroll_y: f32,
+    prev_scroll_y: f32,
+    max_scroll_y: f32,
+    follow_lock: bool,
+) -> (bool, bool) {
+    if switched || user_sent {
+        return (true, true);
+    }
+    let user_scrolled_up = max_scroll_y > 1.0
+        && cur_scroll_y + 4.0 < prev_scroll_y
+        && cur_scroll_y < max_scroll_y - 4.0;
+    if user_scrolled_up {
+        return (false, false);
+    }
+    if follow_lock {
+        if is_streaming || grew {
+            return (true, true);
+        }
+        if !near_bottom && was_near_bottom {
+            return (false, false);
+        }
+        return (true, false);
+    }
+    if grew && near_bottom && cur_scroll_y >= prev_scroll_y {
+        return (true, true);
+    }
+    (false, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5642,5 +5678,38 @@ mod tests {
         assert!(!narrow.composer_show_memory_chip);
         assert!(!narrow.composer_show_turbo_chip);
         assert!(narrow.composer_show_overflow);
+    }
+
+    #[test]
+    fn follow_lock_disables_immediately_when_user_scrolls_up_during_streaming() {
+        // Streaming content grows without user scrolling -> stays locked and scrolls down.
+        let (lock, scroll) =
+            update_follow_lock_state(false, false, true, true, false, true, 1000.0, 1000.0, 1120.0, true);
+        assert!(lock);
+        assert!(scroll);
+
+        // User scrolls up while streaming (even slightly) -> unlocks immediately and does NOT yank down.
+        let (lock, scroll) =
+            update_follow_lock_state(false, false, true, false, true, true, 960.0, 1000.0, 1000.0, true);
+        assert!(!lock);
+        assert!(!scroll);
+
+        // User drags scrollbar up further while new streaming tokens arrive -> remains unlocked.
+        let (lock, scroll) =
+            update_follow_lock_state(false, false, true, true, false, false, 600.0, 960.0, 1200.0, false);
+        assert!(!lock);
+        assert!(!scroll);
+
+        // Content shrinks (e.g. collapsed block) clamping offset to new max_scroll_y -> does NOT falsely unlock.
+        let (lock, scroll) =
+            update_follow_lock_state(false, false, false, false, true, true, 800.0, 1000.0, 800.0, true);
+        assert!(lock);
+        assert!(!scroll);
+
+        // Sending a new user message re-enables follow-lock and jumps to bottom.
+        let (lock, scroll) =
+            update_follow_lock_state(false, true, false, true, false, false, 400.0, 400.0, 1200.0, false);
+        assert!(lock);
+        assert!(scroll);
     }
 }

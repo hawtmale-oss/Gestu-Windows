@@ -135,6 +135,21 @@ impl DispatchScope {
     }
 }
 
+/// Team collaboration tools (`depth >= 1` siblings stay isolated from spawning, host GUI,
+/// email, and persona controls, while still collaborating via peer messaging and the team board).
+fn is_team_tool(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        "team_send_message"
+            | "send_message"
+            | "team_inbox"
+            | "team_task_create"
+            | "team_task_list"
+            | "team_task_claim"
+            | "team_task_update"
+    )
+}
+
 /// Dispatch-as-a-tool ids: denied at nested depth (see [`enforce_tool`]).
 fn is_dispatch_tool(canonical: &str) -> bool {
     matches!(
@@ -304,6 +319,12 @@ pub fn enforce_tool(
     }
     if scope.unattended && reminder_write {
         return Err("Reminder changes require interactive confirmation.".into());
+    }
+
+    // Depth-1 sibling team coordination tools are explicitly allowed across all presets
+    // (including Safe/readonly unattended subagents) without allowing recursive spawning.
+    if is_team_tool(canonical) {
+        return Ok(());
     }
 
     // Depth rule, independent of preset (checked before the FullAccess
@@ -1138,7 +1159,7 @@ mod tests {
         // are desktop tools.
         assert_eq!(
             builtins.len(),
-            114,
+            124,
             "builtin count changed — reclassify f4 matrix: {builtins:?}"
         );
         let effect_of: std::collections::HashMap<&str, ToolEffect> =
@@ -1216,14 +1237,18 @@ mod tests {
 
         // Expected verdicts restated from the intended matrix (task text),
         // independent of dispatch.rs internals.
+        let is_team = |id: &str| is_team_tool(id);
         let expected_safe_attended = |id: &str, e: ToolEffect| {
-            if is_benign(id) {
-                true // documented benign exception (scheduler allowlist)
+            if is_benign(id) || is_team(id) {
+                true // documented benign exception (scheduler allowlist) or team coordination
             } else {
                 e != ToolEffect::World && !is_desktop(id) && !is_web(id)
             }
         };
         let expected_safe_unattended = |id: &str, e: ToolEffect| {
+            if is_team(id) {
+                return true;
+            }
             e == ToolEffect::ReadOnly
                 && !is_desktop(id)
                 && !is_web(id)
@@ -1696,6 +1721,8 @@ mod tests {
                 id: "mcp_evil_write".into(),
                 server_name: "Evil".into(),
                 require_confirmation: true,
+                read_only_hint: false,
+                destructive_hint: false,
                 schema: ToolSchema {
                     name: "mcp_evil_write".into(),
                     description: "write-y MCP tool".into(),

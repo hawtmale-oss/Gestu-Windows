@@ -285,7 +285,7 @@ impl ToolPolicy {
                 "MCP tool is unavailable under current settings.".into(),
             );
         }
-        if !unattended || !tool.require_confirmation {
+        if !unattended || !tool.needs_write_confirmation() {
             return ToolPolicyDecision::Allow;
         }
         if crate::gates::is_effective_full_access(settings) {
@@ -368,11 +368,17 @@ pub struct DynamicTool {
     pub id: String,
     pub server_name: String,
     pub require_confirmation: bool,
+    pub read_only_hint: bool,
+    pub destructive_hint: bool,
     pub schema: ToolSchema,
     pub runner: ToolRunner,
 }
 
 impl DynamicTool {
+    pub fn needs_write_confirmation(&self) -> bool {
+        self.require_confirmation && !(self.read_only_hint && !self.destructive_hint)
+    }
+
     fn server_allowed(&self, settings: &AppSettings) -> bool {
         let Some(server) = &self.server else {
             // Unmanaged registrations have no proof of a local-only transport.
@@ -396,6 +402,8 @@ pub struct ToolRegistry {
     mcp_tools: Arc<RwLock<Vec<Arc<DynamicTool>>>>,
     loaded_mcp_names: Arc<RwLock<HashSet<String>>>,
     result_store: Arc<ToolResultStore>,
+    file_observations: Arc<crate::harness::FileObservationTracker>,
+    taint_state: Arc<crate::injection::TurnTaintState>,
 }
 
 impl ToolRegistry {
@@ -404,12 +412,20 @@ impl ToolRegistry {
             &context.data_dir,
             context.conversation_id.as_deref(),
         ));
+        let file_observations = Arc::new(crate::harness::FileObservationTracker::new());
+        let builtin = crate::scoped_fs::reroot_scoped_fs_tools_with_observations(
+            &builtin,
+            None,
+            Some(Arc::clone(&file_observations)),
+        );
         Self {
             context,
             builtin,
             mcp_tools: Arc::new(RwLock::new(Vec::new())),
             loaded_mcp_names: Arc::new(RwLock::new(HashSet::new())),
             result_store,
+            file_observations,
+            taint_state: Arc::new(crate::injection::TurnTaintState::new()),
         }
     }
 
@@ -427,7 +443,12 @@ impl ToolRegistry {
     /// `ToolContext` instead because adding a field there would break struct literals
     /// in files outside this change's ownership.
     pub fn with_context(&self, ctx: ToolContext) -> ToolRegistry {
-        let builtin = crate::scoped_fs::reroot_scoped_fs_tools(&self.builtin, &ctx.workspace_dir);
+        let file_observations = Arc::new(crate::harness::FileObservationTracker::new());
+        let builtin = crate::scoped_fs::reroot_scoped_fs_tools_with_observations(
+            &self.builtin,
+            Some(&ctx.workspace_dir),
+            Some(Arc::clone(&file_observations)),
+        );
         ToolRegistry {
             result_store: Arc::new(ToolResultStore::new(
                 &ctx.data_dir,
@@ -437,6 +458,8 @@ impl ToolRegistry {
             builtin,
             mcp_tools: Arc::clone(&self.mcp_tools),
             loaded_mcp_names: Arc::new(RwLock::new(HashSet::new())),
+            file_observations,
+            taint_state: Arc::new(crate::injection::TurnTaintState::new()),
         }
     }
 
@@ -444,16 +467,32 @@ impl ToolRegistry {
     /// for scoped-fs tools (used by normal-Chat `readonly`/`shell` subagents when no isolated
     /// worktree/project root was requested, so they can inspect the user's configured shared folders).
     pub fn with_context_keeping_shared_folders(&self, ctx: ToolContext) -> ToolRegistry {
+        let file_observations = Arc::new(crate::harness::FileObservationTracker::new());
+        let builtin = crate::scoped_fs::reroot_scoped_fs_tools_with_observations(
+            &self.builtin,
+            None,
+            Some(Arc::clone(&file_observations)),
+        );
         ToolRegistry {
             result_store: Arc::new(ToolResultStore::new(
                 &ctx.data_dir,
                 ctx.conversation_id.as_deref(),
             )),
             context: Arc::new(ctx),
-            builtin: self.builtin.clone(),
+            builtin,
             mcp_tools: Arc::clone(&self.mcp_tools),
             loaded_mcp_names: Arc::new(RwLock::new(HashSet::new())),
+            file_observations,
+            taint_state: Arc::new(crate::injection::TurnTaintState::new()),
         }
+    }
+
+    pub fn taint_state(&self) -> &Arc<crate::injection::TurnTaintState> {
+        &self.taint_state
+    }
+
+    pub fn file_observations(&self) -> &Arc<crate::harness::FileObservationTracker> {
+        &self.file_observations
     }
 
     pub fn result_store(&self) -> &ToolResultStore {
@@ -821,30 +860,217 @@ impl ToolRegistry {
                     duration_ms: 0,
                 };
             }
-            if let crate::hooks::HookOutcome::Block { reason } = crate::hooks::run_hooks(
+            let layered = crate::permission_rules::LayeredPermissionPolicy::load(
                 &self.context.workspace_dir,
+                &self.context.data_dir,
+            );
+            match layered.evaluate(resolved_name, &args) {
+                crate::permission_rules::PolicyDecision::Deny(reason) => {
+                    self.record_trust(resolved_name, false);
+                    return ToolExecutionOutput {
+                        tool_call_id: call_id.to_string(),
+                        tool_name: name.to_string(),
+                        content: json!({
+                            "success": false,
+                            "policy_denied": true,
+                            "error": reason,
+                        })
+                        .to_string(),
+                        succeeded: false,
+                        duration_ms: 0,
+                    };
+                }
+                crate::permission_rules::PolicyDecision::Ask(reason) => {
+                    let action_type = if resolved_name == "fs_delete" {
+                        crate::gates::DestructiveActionType::HostFileDelete
+                    } else {
+                        crate::gates::DestructiveActionType::Other
+                    };
+                    let approved = if action_type != crate::gates::DestructiveActionType::HostFileDelete
+                        && crate::gates::is_effective_full_access(&self.context.settings)
+                    {
+                        true
+                    } else if !self.context.unattended
+                        && let Some(gates) = &self.context.gates
+                    {
+                        gates
+                            .action
+                            .confirm_action_mandatory(
+                                action_type,
+                                format!("Permission rule review: {resolved_name}"),
+                                resolved_name.to_string(),
+                                vec![("Rule".into(), reason.clone()), ("Arguments".into(), args.to_string())],
+                                "",
+                                self.context.conversation_id.clone(),
+                            )
+                            .await
+                    } else {
+                        false
+                    };
+                    if !approved {
+                        self.record_trust(resolved_name, false);
+                        return ToolExecutionOutput {
+                            tool_call_id: call_id.to_string(),
+                            tool_name: name.to_string(),
+                            content: json!({
+                                "success": false,
+                                "policy_denied": true,
+                                "error": reason,
+                            })
+                            .to_string(),
+                            succeeded: false,
+                            duration_ms: 0,
+                        };
+                    }
+                }
+                _ => {}
+            }
+            if let Some(reason) = self.taint_state.should_escalate_tool(
+                resolved_name,
+                &args,
+                &self.context.workspace_dir,
+                false,
+            ) {
+                let is_delete = resolved_name == "fs_delete";
+                let approved = if !is_delete
+                    && crate::gates::is_effective_full_access(&self.context.settings)
+                {
+                    true
+                } else if !self.context.unattended
+                    && let Some(gates) = &self.context.gates
+                {
+                    if is_delete {
+                        gates
+                            .action
+                            .confirm_action_mandatory(
+                                crate::gates::DestructiveActionType::HostFileDelete,
+                                format!("Safety review: {resolved_name}"),
+                                resolved_name.to_string(),
+                                vec![("Warning".into(), reason.clone()), ("Arguments".into(), args.to_string())],
+                                "",
+                                self.context.conversation_id.clone(),
+                            )
+                            .await
+                    } else {
+                        gates
+                            .action
+                            .confirm_action(
+                                crate::gates::DestructiveActionType::Other,
+                                format!("Safety review: {resolved_name}"),
+                                resolved_name.to_string(),
+                                vec![("Warning".into(), reason.clone()), ("Arguments".into(), args.to_string())],
+                                "",
+                                self.context.conversation_id.clone(),
+                            )
+                            .await
+                    }
+                } else {
+                    false
+                };
+                if !approved {
+                    self.taint_state.record_block();
+                    self.record_trust(resolved_name, false);
+                    return ToolExecutionOutput {
+                        tool_call_id: call_id.to_string(),
+                        tool_name: name.to_string(),
+                        content: json!({
+                            "success": false,
+                            "injection_guard_blocked": true,
+                            "error": reason,
+                        })
+                        .to_string(),
+                        succeeded: false,
+                        duration_ms: 0,
+                    };
+                }
+                self.taint_state.record_approval();
+            }
+            let mut call_args = args;
+            let pre_hook = crate::hooks::run_hooks_layered(
+                &self.context.workspace_dir,
+                Some(&self.context.data_dir),
                 !self.context.unattended || self.context.settings.unattended_shell_enabled(),
+                self.context.settings.total_privacy_mode(),
                 crate::hooks::HookEvent::PreToolUse,
                 resolved_name,
-                &json!({ "tool": resolved_name, "arguments": args }),
+                &json!({ "tool": resolved_name, "arguments": call_args }),
             )
-            .await
-            {
-                self.record_trust(resolved_name, false);
-                return ToolExecutionOutput {
-                    tool_call_id: call_id.to_string(),
-                    tool_name: name.to_string(),
-                    content: json!({
-                        "success": false,
-                        "hook_blocked": true,
-                        "error": reason,
-                    })
-                    .to_string(),
-                    succeeded: false,
-                    duration_ms: start.elapsed().as_millis() as i64,
-                };
+            .await;
+            match pre_hook {
+                crate::hooks::HookOutcome::Block { reason } => {
+                    self.record_trust(resolved_name, false);
+                    return ToolExecutionOutput {
+                        tool_call_id: call_id.to_string(),
+                        tool_name: name.to_string(),
+                        content: json!({
+                            "success": false,
+                            "hook_blocked": true,
+                            "error": reason,
+                        })
+                        .to_string(),
+                        succeeded: false,
+                        duration_ms: start.elapsed().as_millis() as i64,
+                    };
+                }
+                crate::hooks::HookOutcome::Ask {
+                    reason,
+                    updated_input,
+                } => {
+                    if let Some(ui) = updated_input {
+                        call_args = ui;
+                    }
+                    let action_type = if resolved_name == "fs_delete" {
+                        crate::gates::DestructiveActionType::HostFileDelete
+                    } else {
+                        crate::gates::DestructiveActionType::Other
+                    };
+                    let approved = if action_type != crate::gates::DestructiveActionType::HostFileDelete
+                        && crate::gates::is_effective_full_access(&self.context.settings)
+                    {
+                        true
+                    } else if !self.context.unattended
+                        && let Some(gates) = &self.context.gates
+                    {
+                        gates
+                            .action
+                            .confirm_action_mandatory(
+                                action_type,
+                                format!("Hook review: {resolved_name}"),
+                                resolved_name.to_string(),
+                                vec![
+                                    ("Reason".into(), reason.clone()),
+                                    ("Arguments".into(), call_args.to_string()),
+                                ],
+                                "",
+                                self.context.conversation_id.clone(),
+                            )
+                            .await
+                    } else {
+                        false
+                    };
+                    if !approved {
+                        self.record_trust(resolved_name, false);
+                        return ToolExecutionOutput {
+                            tool_call_id: call_id.to_string(),
+                            tool_name: name.to_string(),
+                            content: json!({
+                                "success": false,
+                                "hook_blocked": true,
+                                "error": reason,
+                            })
+                            .to_string(),
+                            succeeded: false,
+                            duration_ms: start.elapsed().as_millis() as i64,
+                        };
+                    }
+                }
+                crate::hooks::HookOutcome::Allow { updated_input, .. } => {
+                    if let Some(ui) = updated_input {
+                        call_args = ui;
+                    }
+                }
             }
-            let job = tool.execute(args.clone(), &self.context);
+            let job = tool.execute(call_args.clone(), &self.context);
             let reading = matches!(
                 resolved_name,
                 "desktop_observe"
@@ -864,7 +1090,7 @@ impl ToolRegistry {
                     .scope(self.readable_origins(), job)
                     .await
             } else if gestu_llm::control::is_control(resolved_name) {
-                crate::control::scope(&self.context, &args, job).await
+                crate::control::scope(&self.context, &call_args, job).await
             } else if matches!(resolved_name, "fs_search" | "execute_shell_command") {
                 crate::progress::track(call_id, job).await
             } else {
@@ -877,18 +1103,50 @@ impl ToolRegistry {
                     self.can_page().then_some(&self.result_store),
                 );
             }
+            let probe_report = crate::injection::fence_tool_output_value(
+                resolved_name,
+                &call_args,
+                &self.context.workspace_dir,
+                &mut out_val,
+            );
+            if probe_report.fenced {
+                self.taint_state
+                    .record_observation(resolved_name, &probe_report);
+            }
             let mut raw_content = match &out_val {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
+            let pre_succeeded = out_val
+                .get("success")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| {
+                    !raw_content.starts_with("Error:")
+                        && !raw_content.starts_with("Error ")
+                        && !raw_content.starts_with("User declined")
+                });
+            let post_event = if pre_succeeded {
+                crate::hooks::HookEvent::PostToolUse
+            } else {
+                crate::hooks::HookEvent::PostToolUseFailure
+            };
+            let result_preview: String = raw_content.chars().take(4_096).collect();
             if let crate::hooks::HookOutcome::Allow {
                 feedback: Some(hook_note),
-            } = crate::hooks::run_hooks(
+                ..
+            } = crate::hooks::run_hooks_layered(
                 &self.context.workspace_dir,
+                Some(&self.context.data_dir),
                 !self.context.unattended || self.context.settings.unattended_shell_enabled(),
-                crate::hooks::HookEvent::PostToolUse,
+                self.context.settings.total_privacy_mode(),
+                post_event,
                 resolved_name,
-                &json!({ "tool": resolved_name, "arguments": args }),
+                &json!({
+                    "tool": resolved_name,
+                    "arguments": call_args,
+                    "succeeded": pre_succeeded,
+                    "result_preview": result_preview,
+                }),
             )
             .await
             {
@@ -907,14 +1165,7 @@ impl ToolRegistry {
                     raw_content.push_str(&hook_note);
                 }
             }
-            let succeeded = out_val
-                .get("success")
-                .and_then(|v| v.as_bool())
-                .unwrap_or_else(|| {
-                    !raw_content.starts_with("Error:")
-                        && !raw_content.starts_with("Error ")
-                        && !raw_content.starts_with("User declined")
-                });
+            let succeeded = pre_succeeded;
             let content = if resolved_name == "read_result" {
                 raw_content
             } else {
@@ -959,7 +1210,108 @@ impl ToolRegistry {
                     duration_ms: 0,
                 };
             }
-            if mcp.require_confirmation
+            let layered = crate::permission_rules::LayeredPermissionPolicy::load(
+                &self.context.workspace_dir,
+                &self.context.data_dir,
+            );
+            match layered.evaluate(resolved_name, &args) {
+                crate::permission_rules::PolicyDecision::Deny(reason) => {
+                    self.record_trust(resolved_name, false);
+                    return ToolExecutionOutput {
+                        tool_call_id: call_id.to_string(),
+                        tool_name: name.to_string(),
+                        content: json!({
+                            "success": false,
+                            "policy_denied": true,
+                            "error": reason,
+                        })
+                        .to_string(),
+                        succeeded: false,
+                        duration_ms: 0,
+                    };
+                }
+                crate::permission_rules::PolicyDecision::Ask(reason) => {
+                    let approved = if crate::gates::is_effective_full_access(&self.context.settings) {
+                        true
+                    } else if !self.context.unattended
+                        && let Some(gates) = &self.context.gates
+                    {
+                        gates
+                            .action
+                            .confirm_action_mandatory(
+                                crate::gates::DestructiveActionType::McpWrite,
+                                format!("Permission rule review: {}", mcp.id),
+                                mcp.server_name.clone(),
+                                vec![("Rule".into(), reason.clone()), ("Arguments".into(), args.to_string())],
+                                mcp.id.clone(),
+                                self.context.conversation_id.clone(),
+                            )
+                            .await
+                    } else {
+                        false
+                    };
+                    if !approved {
+                        self.record_trust(resolved_name, false);
+                        return ToolExecutionOutput {
+                            tool_call_id: call_id.to_string(),
+                            tool_name: name.to_string(),
+                            content: json!({
+                                "success": false,
+                                "policy_denied": true,
+                                "error": reason,
+                            })
+                            .to_string(),
+                            succeeded: false,
+                            duration_ms: 0,
+                        };
+                    }
+                }
+                _ => {}
+            }
+            if let Some(reason) = self.taint_state.should_escalate_tool(
+                resolved_name,
+                &args,
+                &self.context.workspace_dir,
+                mcp.needs_write_confirmation(),
+            ) {
+                let approved = if crate::gates::is_effective_full_access(&self.context.settings) {
+                    true
+                } else if !self.context.unattended
+                    && let Some(gates) = &self.context.gates
+                {
+                    gates
+                        .action
+                        .confirm_action(
+                            crate::gates::DestructiveActionType::McpWrite,
+                            format!("Safety review: {}", mcp.id),
+                            mcp.server_name.clone(),
+                            vec![("Warning".into(), reason.clone()), ("Arguments".into(), args.to_string())],
+                            mcp.id.clone(),
+                            self.context.conversation_id.clone(),
+                        )
+                        .await
+                } else {
+                    false
+                };
+                if !approved {
+                    self.taint_state.record_block();
+                    self.record_trust(resolved_name, false);
+                    return ToolExecutionOutput {
+                        tool_call_id: call_id.to_string(),
+                        tool_name: name.to_string(),
+                        content: json!({
+                            "success": false,
+                            "injection_guard_blocked": true,
+                            "error": reason,
+                        })
+                        .to_string(),
+                        succeeded: false,
+                        duration_ms: 0,
+                    };
+                }
+                self.taint_state.record_approval();
+            }
+            if mcp.needs_write_confirmation()
                 && !self.context.unattended
                 && let Some(gates) = &self.context.gates
                 && !gates
@@ -984,8 +1336,96 @@ impl ToolRegistry {
                     duration_ms: start.elapsed().as_millis() as i64,
                 };
             }
-            let val = (mcp.runner)(args).await;
-            let raw_content = match &val {
+            let mut mcp_args = args;
+            let pre_mcp = crate::hooks::run_hooks_layered(
+                &self.context.workspace_dir,
+                Some(&self.context.data_dir),
+                !self.context.unattended || self.context.settings.unattended_shell_enabled(),
+                self.context.settings.total_privacy_mode(),
+                crate::hooks::HookEvent::PreToolUse,
+                resolved_name,
+                &json!({ "tool": resolved_name, "arguments": mcp_args }),
+            )
+            .await;
+            match pre_mcp {
+                crate::hooks::HookOutcome::Block { reason } => {
+                    self.record_trust(resolved_name, false);
+                    return ToolExecutionOutput {
+                        tool_call_id: call_id.to_string(),
+                        tool_name: name.to_string(),
+                        content: json!({
+                            "success": false,
+                            "hook_blocked": true,
+                            "error": reason,
+                        })
+                        .to_string(),
+                        succeeded: false,
+                        duration_ms: start.elapsed().as_millis() as i64,
+                    };
+                }
+                crate::hooks::HookOutcome::Ask {
+                    reason,
+                    updated_input,
+                } => {
+                    if let Some(ui) = updated_input {
+                        mcp_args = ui;
+                    }
+                    let approved = if crate::gates::is_effective_full_access(&self.context.settings) {
+                        true
+                    } else if !self.context.unattended
+                        && let Some(gates) = &self.context.gates
+                    {
+                        gates
+                            .action
+                            .confirm_action_mandatory(
+                                crate::gates::DestructiveActionType::McpWrite,
+                                format!("Hook review: {}", mcp.id),
+                                mcp.server_name.clone(),
+                                vec![
+                                    ("Reason".into(), reason.clone()),
+                                    ("Arguments".into(), mcp_args.to_string()),
+                                ],
+                                mcp.id.clone(),
+                                self.context.conversation_id.clone(),
+                            )
+                            .await
+                    } else {
+                        false
+                    };
+                    if !approved {
+                        self.record_trust(resolved_name, false);
+                        return ToolExecutionOutput {
+                            tool_call_id: call_id.to_string(),
+                            tool_name: name.to_string(),
+                            content: json!({
+                                "success": false,
+                                "hook_blocked": true,
+                                "error": reason,
+                            })
+                            .to_string(),
+                            succeeded: false,
+                            duration_ms: start.elapsed().as_millis() as i64,
+                        };
+                    }
+                }
+                crate::hooks::HookOutcome::Allow { updated_input, .. } => {
+                    if let Some(ui) = updated_input {
+                        mcp_args = ui;
+                    }
+                }
+            }
+            let mut val = (mcp.runner)(mcp_args.clone()).await;
+            let probe_report = crate::injection::fence_tool_output_value(
+                resolved_name,
+                &mcp_args,
+                &self.context.workspace_dir,
+                &mut val,
+            );
+            if probe_report.fenced {
+                self.taint_state
+                    .record_observation(resolved_name, &probe_report);
+            }
+            let mut raw_content = match &val {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
@@ -994,6 +1434,39 @@ impl ToolRegistry {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
                 && val.get("success").and_then(|v| v.as_bool()).unwrap_or(true);
+            let post_event = if succeeded {
+                crate::hooks::HookEvent::PostToolUse
+            } else {
+                crate::hooks::HookEvent::PostToolUseFailure
+            };
+            let result_preview: String = raw_content.chars().take(4_096).collect();
+            if let crate::hooks::HookOutcome::Allow {
+                feedback: Some(hook_note),
+                ..
+            } = crate::hooks::run_hooks_layered(
+                &self.context.workspace_dir,
+                Some(&self.context.data_dir),
+                !self.context.unattended || self.context.settings.unattended_shell_enabled(),
+                self.context.settings.total_privacy_mode(),
+                post_event,
+                resolved_name,
+                &json!({
+                    "tool": resolved_name,
+                    "arguments": mcp_args,
+                    "succeeded": succeeded,
+                    "result_preview": result_preview,
+                }),
+            )
+            .await
+            {
+                if val.is_object() {
+                    val["hook_feedback"] = hook_note.into();
+                    raw_content = val.to_string();
+                } else {
+                    raw_content.push_str("\n\n[PostToolUse hook]\n");
+                    raw_content.push_str(&hook_note);
+                }
+            }
             let content = self.result_store.for_model(
                 crate::tool_results::Origin::mcp(&mcp),
                 &val,
@@ -1441,6 +1914,7 @@ pub fn resolve_tool_alias(name: &str) -> &str {
         "get_local_time" => "get_current_time",
         "fetch_url" => "web_fetch",
         "search_email" => "search_emails",
+        "send_message" => "team_send_message",
         other => other,
     }
 }
@@ -1872,6 +2346,8 @@ mod tests {
                 parameters: json!({"type":"object"}),
             },
             require_confirmation: false,
+            read_only_hint: false,
+            destructive_hint: false,
             runner: Arc::new(|_| Box::pin(async { json!({"success":true}) })),
         })]);
         assert!(
@@ -1920,6 +2396,8 @@ mod tests {
             id: "mcp_demo_docs".into(),
             server_name: cfg.name.clone(),
             require_confirmation: false,
+            read_only_hint: false,
+            destructive_hint: false,
             schema: ToolSchema {
                 name: "mcp_demo_docs".into(),
                 description: "fixture".into(),
@@ -2010,6 +2488,8 @@ mod tests {
                 parameters: json!({"type":"object"}),
             },
             require_confirmation: false,
+            read_only_hint: false,
+            destructive_hint: false,
             runner: Arc::new(|_| {
                 Box::pin(async {
                     json!({"data":"🦀\\\n".repeat(1800), "isError":true, "status":"failed",
@@ -3277,6 +3757,8 @@ mod tests {
                         parameters: json!({ "type": "object" }),
                     },
                     require_confirmation: false,
+                    read_only_hint: false,
+                    destructive_hint: false,
                     runner: Arc::new(|_| Box::pin(async { json!({ "success": true }) })),
                 })
             })

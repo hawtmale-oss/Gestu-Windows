@@ -161,7 +161,18 @@ impl<E: ToolExecutor + ?Sized> UnattendedToolPolicy<E> {
 }
 
 fn is_unattended_safe_world_tool(canonical_name: &str) -> bool {
-    matches!(canonical_name, "send_notification" | "schedule_task")
+    matches!(
+        canonical_name,
+        "send_notification"
+            | "schedule_task"
+            | "team_send_message"
+            | "send_message"
+            | "team_inbox"
+            | "team_task_create"
+            | "team_task_list"
+            | "team_task_claim"
+            | "team_task_update"
+    )
 }
 
 fn is_unattended_blocked_tool(canonical_name: &str) -> bool {

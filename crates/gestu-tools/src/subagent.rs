@@ -83,6 +83,43 @@ fn parse_browser_profile_arg(args: &Value) -> Result<BrowserProfileChoice, Strin
         })
 }
 
+fn parse_effort_arg(args: &Value) -> Result<Option<String>, String> {
+    match args
+        .get("effort")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => Ok(None),
+        Some(raw) => {
+            let lowered = raw.to_ascii_lowercase();
+            let normalized = if lowered == "none" {
+                "off".to_string()
+            } else {
+                lowered
+            };
+            if matches!(
+                normalized.as_str(),
+                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            ) {
+                Ok(Some(normalized))
+            } else {
+                Err(format!(
+                    "Invalid subagent effort '{raw}'. Expected one of: 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'."
+                ))
+            }
+        }
+    }
+}
+
+fn parse_model_arg(args: &Value) -> Option<String> {
+    args.get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 fn parse_mode_arg(args: &Value) -> Result<String, String> {
     match args
         .get("mode")
@@ -166,6 +203,10 @@ pub struct SubagentRequest {
     /// `"readonly"` (default, Safe preset — zero write side effects), `"shell"` (workspace +
     /// PowerShell), or `"worktree"` (Standard preset inside an isolated git worktree branch).
     pub mode: String,
+    /// Optional model ID, service ID, or tier alias (`fast`, `balanced`, `strong`) for this worker.
+    pub model: Option<String>,
+    /// Optional raw thinking/reasoning effort wire string (`off|minimal|low|medium|high|xhigh|max`).
+    pub effort: Option<String>,
     pub workspace_dir: PathBuf,
     pub parent_conversation_id: Option<String>,
     /// Dedicated built-in browser profile ID assigned to this worker (`None` disables browser tools).
@@ -225,6 +266,10 @@ pub struct PersistedSubagent {
     pub agent_id: String,
     pub role: String,
     pub mode: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
     pub status: SubagentState,
     pub workspace: String,
     #[serde(default)]
@@ -293,6 +338,8 @@ impl PersistedSubagent {
             "agent_id": self.agent_id,
             "role": self.role,
             "mode": self.mode,
+            "model": self.model,
+            "effort": self.effort,
             "status": self.status.as_str(),
             "workspace": self.workspace,
             "repo_root": self.repo_root,
@@ -311,11 +358,55 @@ impl PersistedSubagent {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct TeamPeerInfo {
+    pub agent_id: String,
+    pub role: String,
+    pub status: &'static str,
+}
+
+/// Live or completed conversation snapshot for a single subagent worker, returned with zero
+/// disk I/O for the right-side Subagent Conversations panel.
+#[derive(Debug, Clone)]
+pub struct SubagentConversationSnapshot {
+    pub agent_id: String,
+    pub role: String,
+    pub mode: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub status: SubagentState,
+    pub workspace: String,
+    pub branch: Option<String>,
+    pub turns: u32,
+    pub tool_calls: usize,
+    pub elapsed_ms: u64,
+    pub active_tool: Option<String>,
+    pub last_activity: Option<String>,
+    pub last_prompt: String,
+    pub last_summary: Option<String>,
+    pub last_error: Option<String>,
+    pub messages: Vec<ChatMessage>,
+    pub live_streaming_text: String,
+    pub live_streaming_reasoning: String,
+}
+
 struct LiveWorkerHandle {
     record: PersistedSubagent,
     cancel_tx: Option<watch::Sender<bool>>,
+    peer_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     notify: Arc<Notify>,
     turn_gen: u64,
+    live_messages: Vec<ChatMessage>,
+    live_streaming_text: String,
+    live_streaming_reasoning: String,
+}
+
+impl LiveWorkerHandle {
+    fn clear_live_buffers(&mut self) {
+        self.live_messages.clear();
+        self.live_streaming_text.clear();
+        self.live_streaming_reasoning.clear();
+    }
 }
 
 pub struct SubagentManager {
@@ -340,6 +431,76 @@ impl SubagentManager {
     pub fn global() -> &'static Arc<SubagentManager> {
         static GLOBAL: OnceLock<Arc<SubagentManager>> = OnceLock::new();
         GLOBAL.get_or_init(|| Arc::new(SubagentManager::new()))
+    }
+
+    /// Attaches a live peer-message inbox channel for a running worker (drained by
+    /// `TurnOptions.steering_rx` at loop iteration boundaries and before completion).
+    pub fn attach_peer_channel(
+        &self,
+        agent_id: &str,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(agent_id) {
+            entry.peer_tx = Some(tx);
+        }
+        rx
+    }
+
+    /// Attempts live delivery of a peer message into a running worker's `steering_rx`.
+    pub fn deliver_live_peer_message(&self, agent_id: &str, formatted: String) -> bool {
+        let guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(agent_id)
+            .filter(|e| e.record.status == SubagentState::Running)
+            .and_then(|e| e.peer_tx.as_ref())
+            .is_some_and(|tx| tx.send(formatted).is_ok())
+    }
+
+    pub fn parent_conversation_id_for(&self, agent_id: &str) -> Option<String> {
+        let guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(agent_id)
+            .and_then(|e| e.record.parent_conversation_id.clone())
+    }
+
+    pub fn role_for(&self, agent_id: &str) -> Option<String> {
+        let guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(agent_id).map(|e| e.record.role.clone())
+    }
+
+    pub fn team_peers_for(&self, team_id: &str) -> Vec<TeamPeerInfo> {
+        let guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .filter(|e| e.record.parent_conversation_id.as_deref() == Some(team_id))
+            .map(|e| TeamPeerInfo {
+                agent_id: e.record.agent_id.clone(),
+                role: e.record.role.clone(),
+                status: e.record.status.as_str(),
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_worker(&self, record: PersistedSubagent) {
+        let id = record.agent_id.clone();
+        self.workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id,
+                LiveWorkerHandle {
+                    record,
+                    cancel_tx: None,
+                    peer_tx: None,
+                    notify: Arc::new(Notify::new()),
+                    turn_gen: 1,
+                    live_messages: Vec::new(),
+                    live_streaming_text: String::new(),
+                    live_streaming_reasoning: String::new(),
+                },
+            );
     }
 
     /// Registers a host callback invoked whenever a subagent transitions state or reports
@@ -460,6 +621,126 @@ impl SubagentManager {
             let _ = self.kill(id, false, data_dir);
         }
         ids.len()
+    }
+
+    /// Seeds the live in-memory transcript for a running subagent turn so the right-side Agents
+    /// panel immediately displays the user prompt and prior history while the worker executes.
+    pub fn begin_live_turn(&self, agent_id: &str, user_msg: ChatMessage) {
+        let updated = {
+            let mut guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(agent_id) {
+                entry.live_messages = entry.record.history.clone();
+                entry.live_messages.push(user_msg);
+                entry.live_streaming_text.clear();
+                entry.live_streaming_reasoning.clear();
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.fire_on_change();
+        }
+    }
+
+    /// Appends a completed message (assistant tool-call, tool result, or reply) to the live
+    /// in-memory subagent transcript and clears streaming deltas for the next step.
+    pub fn append_live_message(&self, agent_id: &str, msg: ChatMessage) {
+        let updated = {
+            let mut guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(agent_id)
+                && entry.record.status == SubagentState::Running
+            {
+                entry.live_messages.push(msg);
+                entry.live_streaming_text.clear();
+                entry.live_streaming_reasoning.clear();
+                entry.record.updated_at_ms = Utc::now().timestamp_millis();
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.fire_on_change();
+        }
+    }
+
+    /// Appends live streaming text or reasoning deltas to the in-memory subagent buffer (capped
+    /// at 64 KB to keep UI renders snappy).
+    pub fn append_live_delta(
+        &self,
+        agent_id: &str,
+        text_delta: Option<&str>,
+        reasoning_delta: Option<&str>,
+    ) {
+        const MAX_LIVE_DELTA_BYTES: usize = 64 * 1024;
+        let mut guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(agent_id)
+            && entry.record.status == SubagentState::Running
+        {
+            if let Some(t) = text_delta
+                && entry.live_streaming_text.len() < MAX_LIVE_DELTA_BYTES
+            {
+                entry.live_streaming_text.push_str(t);
+            }
+            if let Some(r) = reasoning_delta
+                && entry.live_streaming_reasoning.len() < MAX_LIVE_DELTA_BYTES
+            {
+                entry.live_streaming_reasoning.push_str(r);
+            }
+        }
+    }
+
+    /// Returns a zero-disk-I/O conversation snapshot for a single subagent worker.
+    pub fn conversation_snapshot(&self, agent_id: &str) -> Option<SubagentConversationSnapshot> {
+        let guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get(agent_id)?;
+        let rec = &entry.record;
+        let turn_start = if rec.turn_started_at_ms > 0 {
+            rec.turn_started_at_ms
+        } else {
+            rec.created_at_ms
+        };
+        let elapsed_ms = if rec.status == SubagentState::Running {
+            let current_turn_ms = Utc::now()
+                .timestamp_millis()
+                .saturating_sub(turn_start)
+                .max(0) as u64;
+            rec.total_elapsed_ms.saturating_add(current_turn_ms)
+        } else {
+            rec.total_elapsed_ms
+        };
+        let tool_calls = if rec.status == SubagentState::Running {
+            rec.total_tool_calls.saturating_add(rec.live_tool_calls)
+        } else {
+            rec.total_tool_calls
+        };
+        let messages = if rec.status == SubagentState::Running && !entry.live_messages.is_empty() {
+            entry.live_messages.clone()
+        } else {
+            rec.history.clone()
+        };
+        Some(SubagentConversationSnapshot {
+            agent_id: rec.agent_id.clone(),
+            role: rec.role.clone(),
+            mode: rec.mode.clone(),
+            model: rec.model.clone(),
+            effort: rec.effort.clone(),
+            status: rec.status.clone(),
+            workspace: rec.workspace.clone(),
+            branch: rec.branch.clone(),
+            turns: rec.turns,
+            tool_calls,
+            elapsed_ms,
+            active_tool: rec.active_tool.clone(),
+            last_activity: rec.last_activity.clone(),
+            last_prompt: rec.last_prompt.clone(),
+            last_summary: rec.last_summary.clone(),
+            last_error: rec.last_error.clone(),
+            messages,
+            live_streaming_text: entry.live_streaming_text.clone(),
+            live_streaming_reasoning: entry.live_streaming_reasoning.clone(),
+        })
     }
 
     /// Updates in-memory live progress for a running subagent so `subagent_status` and the UI
@@ -684,6 +965,8 @@ impl SubagentManager {
         role: String,
         prompt: String,
         mode: String,
+        model: Option<String>,
+        effort: Option<String>,
         workspace_dir: PathBuf,
         parent_conversation_id: Option<String>,
         background_parent: bool,
@@ -700,6 +983,8 @@ impl SubagentManager {
             agent_id: agent_id.clone(),
             role: role.clone(),
             mode: mode.clone(),
+            model: model.clone(),
+            effort: effort.clone(),
             status: SubagentState::Running,
             workspace: workspace_dir.display().to_string(),
             repo_root: None,
@@ -729,20 +1014,38 @@ impl SubagentManager {
                 LiveWorkerHandle {
                     record: initial,
                     cancel_tx: Some(cancel_tx),
+                    peer_tx: None,
                     notify: notify.clone(),
                     turn_gen: expected_gen,
+                    live_messages: Vec::new(),
+                    live_streaming_text: String::new(),
+                    live_streaming_reasoning: String::new(),
                 },
             );
         }
         self.fire_on_change();
 
         let start = Instant::now();
+        let hook_ws = workspace_dir.clone();
+        let hook_data = data_dir.clone();
+        let _ = crate::hooks::run_hooks_layered(
+            &hook_ws,
+            Some(&hook_data),
+            true,
+            false,
+            crate::hooks::HookEvent::SubagentStart,
+            &role,
+            &json!({ "agent_id": agent_id, "role": role, "mode": mode }),
+        )
+        .await;
         let outcome = match AssertUnwindSafe(runner.run(SubagentRequest {
             background_parent,
             agent_id: agent_id.clone(),
-            role,
+            role: role.clone(),
             prompt,
-            mode,
+            mode: mode.clone(),
+            model,
+            effort,
             workspace_dir,
             parent_conversation_id,
             browser_profile,
@@ -762,12 +1065,23 @@ impl SubagentManager {
         };
         let elapsed_ms = start.elapsed().as_millis() as u64;
         let killed = *cancel_rx.borrow();
+        let _ = crate::hooks::run_hooks_layered(
+            &hook_ws,
+            Some(&hook_data),
+            true,
+            false,
+            crate::hooks::HookEvent::SubagentStop,
+            &role,
+            &json!({ "agent_id": agent_id, "role": role, "mode": mode, "killed": killed, "elapsed_ms": elapsed_ms }),
+        )
+        .await;
 
         let (out, snapshot) = {
             let mut guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.get_mut(&agent_id) {
                 if entry.turn_gen == expected_gen && entry.record.status == SubagentState::Running {
                     entry.cancel_tx = None;
+                    entry.clear_live_buffers();
                     let v = Self::apply_run_outcome(&mut entry.record, outcome, elapsed_ms, killed);
                     (v, Some(entry.record.clone()))
                 } else {
@@ -804,6 +1118,8 @@ impl SubagentManager {
         role: String,
         prompt: String,
         mode: String,
+        model: Option<String>,
+        effort: Option<String>,
         workspace_dir: PathBuf,
         parent_conversation_id: Option<String>,
         background_parent: bool,
@@ -820,6 +1136,8 @@ impl SubagentManager {
             agent_id: agent_id.clone(),
             role: role.clone(),
             mode: mode.clone(),
+            model: model.clone(),
+            effort: effort.clone(),
             status: SubagentState::Running,
             workspace: workspace_dir.display().to_string(),
             repo_root: None,
@@ -849,8 +1167,12 @@ impl SubagentManager {
                 LiveWorkerHandle {
                     record: initial,
                     cancel_tx: Some(cancel_tx),
+                    peer_tx: None,
                     notify: notify.clone(),
                     turn_gen: expected_gen,
+                    live_messages: Vec::new(),
+                    live_streaming_text: String::new(),
+                    live_streaming_reasoning: String::new(),
                 },
             );
         }
@@ -860,16 +1182,32 @@ impl SubagentManager {
         let aid_bg = agent_id.clone();
         let role_bg = role.clone();
         let mode_bg = mode.clone();
+        let model_bg = model.clone();
+        let effort_bg = effort.clone();
         let bp_bg = browser_profile.clone();
         let ws_display = workspace_dir.display().to_string();
         tokio::spawn(async move {
             let start = Instant::now();
+            let hook_ws = workspace_dir.clone();
+            let hook_data = data_dir.clone();
+            let _ = crate::hooks::run_hooks_layered(
+                &hook_ws,
+                Some(&hook_data),
+                true,
+                false,
+                crate::hooks::HookEvent::SubagentStart,
+                &role_bg,
+                &json!({ "agent_id": aid_bg, "role": role_bg, "mode": mode_bg }),
+            )
+            .await;
             let outcome = match AssertUnwindSafe(runner.run(SubagentRequest {
                 background_parent,
                 agent_id: aid_bg.clone(),
-                role: role_bg,
+                role: role_bg.clone(),
                 prompt,
-                mode: mode_bg,
+                mode: mode_bg.clone(),
+                model: model_bg,
+                effort: effort_bg,
                 workspace_dir,
                 parent_conversation_id,
                 browser_profile: bp_bg,
@@ -889,6 +1227,16 @@ impl SubagentManager {
             };
             let elapsed_ms = start.elapsed().as_millis() as u64;
             let killed = *cancel_rx.borrow();
+            let _ = crate::hooks::run_hooks_layered(
+                &hook_ws,
+                Some(&hook_data),
+                true,
+                false,
+                crate::hooks::HookEvent::SubagentStop,
+                &role_bg,
+                &json!({ "agent_id": aid_bg, "role": role_bg, "mode": mode_bg, "killed": killed, "elapsed_ms": elapsed_ms }),
+            )
+            .await;
             let snapshot = {
                 let mut guard = mgr.workers.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = guard.get_mut(&aid_bg)
@@ -896,6 +1244,7 @@ impl SubagentManager {
                     && entry.record.status == SubagentState::Running
                 {
                     entry.cancel_tx = None;
+                    entry.clear_live_buffers();
                     let _ = Self::apply_run_outcome(&mut entry.record, outcome, elapsed_ms, killed);
                     Some(entry.record.clone())
                 } else {
@@ -914,6 +1263,8 @@ impl SubagentManager {
             "agent_id": agent_id,
             "role": role,
             "mode": mode,
+            "model": model,
+            "effort": effort,
             "browser_profile": browser_profile,
             "status": "running",
             "workspace": ws_display,
@@ -988,11 +1339,14 @@ impl SubagentManager {
 
     /// Continues an existing subagent with a follow-up message, preserving its multi-turn
     /// `history` and isolated workspace/worktree (restoring from disk if needed).
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_message(
         self: &Arc<Self>,
         runner: Arc<dyn SubagentRunner>,
         agent_id: &str,
         message: String,
+        model_override: Option<String>,
+        effort_override: Option<String>,
         wait: bool,
         data_dir: PathBuf,
         background_parent: bool,
@@ -1029,8 +1383,12 @@ impl SubagentManager {
                     LiveWorkerHandle {
                         record: disk_rec,
                         cancel_tx: None,
+                        peer_tx: None,
                         notify: Arc::new(Notify::new()),
                         turn_gen: 0,
+                        live_messages: Vec::new(),
+                        live_streaming_text: String::new(),
+                        live_streaming_reasoning: String::new(),
                     },
                 );
             }
@@ -1051,6 +1409,12 @@ impl SubagentManager {
             let (cancel_tx, cancel_rx) = watch::channel(false);
             entry.turn_gen = entry.turn_gen.saturating_add(1);
             let gen_id = entry.turn_gen;
+            if let Some(m) = model_override {
+                entry.record.model = Some(m);
+            }
+            if let Some(ef) = effort_override {
+                entry.record.effort = Some(ef);
+            }
             entry.record.status = SubagentState::Running;
             entry.record.last_prompt = message.clone();
             entry.record.turn_started_at_ms = now;
@@ -1075,6 +1439,8 @@ impl SubagentManager {
             role: rec_snapshot.role.clone(),
             prompt: message,
             mode: rec_snapshot.mode.clone(),
+            model: rec_snapshot.model.clone(),
+            effort: rec_snapshot.effort.clone(),
             workspace_dir: PathBuf::from(&rec_snapshot.workspace),
             parent_conversation_id: rec_snapshot.parent_conversation_id.clone(),
             browser_profile: rec_snapshot.browser_profile.clone(),
@@ -1102,6 +1468,7 @@ impl SubagentManager {
                         && entry.record.status == SubagentState::Running
                     {
                         entry.cancel_tx = None;
+                        entry.clear_live_buffers();
                         let v =
                             Self::apply_run_outcome(&mut entry.record, outcome, elapsed_ms, killed);
                         (v, Some(entry.record.clone()))
@@ -1150,6 +1517,7 @@ impl SubagentManager {
                         && entry.record.status == SubagentState::Running
                     {
                         entry.cancel_tx = None;
+                        entry.clear_live_buffers();
                         let _ =
                             Self::apply_run_outcome(&mut entry.record, outcome, elapsed_ms, killed);
                         Some(entry.record.clone())
@@ -1228,6 +1596,10 @@ impl SubagentManager {
                 if let Some(tx) = entry.cancel_tx.take() {
                     let _ = tx.send(true);
                 }
+                if entry.record.history.is_empty() && !entry.live_messages.is_empty() {
+                    entry.record.history = std::mem::take(&mut entry.live_messages);
+                }
+                entry.clear_live_buffers();
                 entry.record.status = SubagentState::Killed;
                 entry.record.updated_at_ms = Utc::now().timestamp_millis();
                 entry.record.live_tool_calls = 0;
@@ -1398,6 +1770,8 @@ impl Tool for SubagentTool {
                     "role": { "type": "string", "description": "Short role title (e.g. 'Codebase Explorer')" },
                     "prompt": { "type": "string", "description": "Self-contained task and expected summary" },
                     "mode": { "type": "string", "enum": ["readonly", "shell", "worktree"], "description": "'readonly' (default, read-only + sandboxed PowerShell), 'shell' (workspace + PowerShell), or 'worktree' (isolated git worktree)" },
+                    "model": { "type": "string", "description": "Optional model ID, provider ID, or tier alias ('fast', 'balanced', 'strong')" },
+                    "effort": { "type": "string", "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "Optional thinking/reasoning effort override" },
                     "workspace": { "type": "string", "description": "Target directory/repo (default: current workspace)" },
                     "browser_profile": { "type": "string", "description": "Browser profile ID (default: auto `sub-<id>`; 'none' disables browser)" }
                 },
@@ -1437,6 +1811,11 @@ impl Tool for SubagentTool {
                 Ok(m) => m,
                 Err(e) => return json!({ "success": false, "error": e }),
             };
+            let model = parse_model_arg(&args);
+            let effort = match parse_effort_arg(&args) {
+                Ok(ef) => ef,
+                Err(e) => return json!({ "success": false, "error": e }),
+            };
             let workspace_dir = match resolve_subagent_workspace(&args, ctx) {
                 Ok(w) => w,
                 Err(e) => return json!({ "success": false, "error": e }),
@@ -1462,6 +1841,8 @@ impl Tool for SubagentTool {
                 role,
                 prompt,
                 mode,
+                model,
+                effort,
                 workspace_dir,
                 ctx.conversation_id.clone(),
                 ctx.unattended,
@@ -1513,6 +1894,8 @@ impl Tool for SubagentSpawnTool {
                     "role": { "type": "string", "description": "Short role title" },
                     "prompt": { "type": "string", "description": "Self-contained task and expected summary" },
                     "mode": { "type": "string", "enum": ["readonly", "shell", "worktree"], "description": "'readonly' (default), 'shell', or 'worktree'" },
+                    "model": { "type": "string", "description": "Optional model ID, provider ID, or tier alias ('fast', 'balanced', 'strong')" },
+                    "effort": { "type": "string", "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "Optional thinking/reasoning effort override" },
                     "workspace": { "type": "string", "description": "Target directory/repo (default: current workspace)" },
                     "browser_profile": { "type": "string", "description": "Browser profile ID (default: auto `sub-<id>`; 'none' disables)" }
                 },
@@ -1577,6 +1960,11 @@ impl Tool for SubagentSpawnTool {
                 role,
                 prompt,
                 mode,
+                parse_model_arg(&args),
+                match parse_effort_arg(&args) {
+                    Ok(ef) => ef,
+                    Err(e) => return json!({ "success": false, "error": e }),
+                },
                 workspace_dir,
                 ctx.conversation_id.clone(),
                 ctx.unattended,
@@ -1681,6 +2069,8 @@ impl Tool for SubagentMessageTool {
                 "properties": {
                     "agent_id": { "type": "string" },
                     "message": { "type": "string" },
+                    "model": { "type": "string", "description": "Optional model override for this follow-up (defaults to worker's persisted model)" },
+                    "effort": { "type": "string", "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "Optional effort override (defaults to worker's persisted effort)" },
                     "wait": { "type": "boolean", "description": "Wait for reply (default true)" }
                 },
                 "required": ["agent_id", "message"]
@@ -1716,6 +2106,11 @@ impl Tool for SubagentMessageTool {
             else {
                 return json!({ "success": false, "error": "'message' is required." });
             };
+            let model_override = parse_model_arg(&args);
+            let effort_override = match parse_effort_arg(&args) {
+                Ok(ef) => ef,
+                Err(e) => return json!({ "success": false, "error": e }),
+            };
             let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(true);
             let mgr = self
                 .manager
@@ -1725,6 +2120,8 @@ impl Tool for SubagentMessageTool {
                 runner,
                 agent_id,
                 message,
+                model_override,
+                effort_override,
                 wait,
                 ctx.data_dir.clone(),
                 ctx.unattended,
@@ -2131,6 +2528,8 @@ mod tests {
             agent_id: orphan_id.into(),
             role: "Orphan".into(),
             mode: "readonly".into(),
+            model: None,
+            effort: None,
             status: SubagentState::Running,
             workspace: dir.display().to_string(),
             repo_root: None,
@@ -2162,6 +2561,8 @@ mod tests {
                 runner.clone(),
                 orphan_id,
                 "resume now".into(),
+                None,
+                None,
                 true,
                 dir.clone(),
                 false,
@@ -2198,6 +2599,8 @@ mod tests {
             agent_id: wt_agent_id.into(),
             role: "Coder".into(),
             mode: "worktree".into(),
+            model: None,
+            effort: None,
             status: SubagentState::Completed,
             workspace: repo_dir.display().to_string(),
             repo_root: None,

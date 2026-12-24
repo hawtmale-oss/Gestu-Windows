@@ -402,6 +402,10 @@ pub fn is_research_tool(tool_name: &str) -> bool {
             | "todo_write"
             | "bg_list"
             | "bg_output"
+            | "team_inbox"
+            | "team_task_list"
+            | "mcp_list_resources"
+            | "mcp_list_prompts"
             | "list_tasks"
             | "list_commitments"
             | "list_email_accounts"
@@ -444,6 +448,8 @@ pub fn is_stateful_interactive_tool(tool_name: &str) -> bool {
                 | "bg_list"
                 | "subagent_status"
                 | "subagent_list"
+                | "team_inbox"
+                | "team_task_list"
                 | "execute_shell_command"
                 | "git_status"
                 | "git_diff"
@@ -465,6 +471,8 @@ pub fn should_dedupe_write_across_turn(tool_name: &str) -> bool {
         || lower == "apply_patch"
         || lower == "subagent"
         || lower.starts_with("subagent_")
+        || lower.starts_with("team_")
+        || lower == "send_message"
         || lower.starts_with("bg_")
         || lower.starts_with("git_")
         || lower.starts_with("browser_")
@@ -749,7 +757,65 @@ pub struct TurnOptions<'a> {
     /// Optional agent tag forwarded to Context Mind's `/tap/ingest` (`x-context-mind-agent`),
     /// e.g. `"main"` or `"main/<subagent-role>"`.
     pub wire_tap_agent: Option<String>,
+    /// Optional workspace/user lifecycle hooks (`SessionStart`, `UserPromptSubmit`, `PreCompact`, `Stop`).
+    pub hooks: Option<&'a dyn TurnLifecycleHooks>,
 }
+
+/// Decision returned by a [`TurnLifecycleHooks`] callback.
+#[derive(Debug, Clone, Default)]
+pub struct TurnHookDecision {
+    pub allow: bool,
+    pub block_reason: Option<String>,
+    pub additional_context: Option<String>,
+}
+
+impl TurnHookDecision {
+    pub fn allow() -> Self {
+        Self {
+            allow: true,
+            block_reason: None,
+            additional_context: None,
+        }
+    }
+}
+
+/// Optional async lifecycle hooks fired by [`ChatTurnEngine`] without coupling `gestu-llm` to
+/// `gestu-tools::hooks`.
+pub trait TurnLifecycleHooks: Send + Sync {
+    fn on_session_start<'a>(
+        &'a self,
+        conversation_id: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = TurnHookDecision> + Send + 'a>> {
+        let _ = conversation_id;
+        Box::pin(async { TurnHookDecision::allow() })
+    }
+    fn on_user_prompt_submit<'a>(
+        &'a self,
+        prompt: &'a str,
+    ) -> Pin<Box<dyn Future<Output = TurnHookDecision> + Send + 'a>> {
+        let _ = prompt;
+        Box::pin(async { TurnHookDecision::allow() })
+    }
+    fn on_pre_compact<'a>(
+        &'a self,
+        kind: &'a str,
+        estimated_tokens: usize,
+        context_window: usize,
+    ) -> Pin<Box<dyn Future<Output = TurnHookDecision> + Send + 'a>> {
+        let _ = (kind, estimated_tokens, context_window);
+        Box::pin(async { TurnHookDecision::allow() })
+    }
+    fn on_stop<'a>(
+        &'a self,
+        final_text: &'a str,
+        tool_calls_made: usize,
+    ) -> Pin<Box<dyn Future<Output = TurnHookDecision> + Send + 'a>> {
+        let _ = (final_text, tool_calls_made);
+        Box::pin(async { TurnHookDecision::allow() })
+    }
+}
+
+const MAX_STOP_HOOK_CONTINUATIONS: usize = 2;
 
 #[derive(Clone)]
 pub struct ChatTurnEngine {
@@ -1038,6 +1104,65 @@ impl ChatTurnEngine {
         }
 
         let mut next_iteration = 0;
+        let mut stop_hook_continuations = 0usize;
+        let mut total_turn_tool_calls = 0usize;
+
+        if let Some(hooks) = options.hooks {
+            if working_history.len() <= 1 {
+                let dec = hooks.on_session_start(None).await;
+                if let Some(extra) = dec.additional_context.filter(|s| !s.trim().is_empty()) {
+                    let note = ChatMessage {
+                        id: format!("hook-session-{}", Uuid::new_v4()),
+                        role: ChatRole::User,
+                        parts: vec![MessagePart::Text(format!("[SessionStart hook]\n{extra}"))],
+                        attachments: Vec::new(),
+                        ui_submission: None,
+                        pending: false,
+                        fallback_service_name: None,
+                        status_note: true,
+                        responses_id: None,
+                        timestamp_epoch_ms: 0,
+                        stat: None,
+                        created_files: Vec::new(),
+                    };
+                    request_history.push(note);
+                }
+            }
+            if let Some(last_user) = working_history
+                .iter()
+                .rev()
+                .find(|m| m.role == ChatRole::User && !m.status_note)
+            {
+                let dec = hooks.on_user_prompt_submit(&last_user.text()).await;
+                if !dec.allow {
+                    let reason = dec
+                        .block_reason
+                        .unwrap_or_else(|| "Blocked by UserPromptSubmit hook.".into());
+                    emit(events_tx, TurnEvent::Failed(reason.clone()));
+                    return Err(LlmError::Generic(reason));
+                }
+                if let Some(extra) = dec.additional_context.filter(|s| !s.trim().is_empty()) {
+                    let note = ChatMessage {
+                        id: format!("hook-prompt-{}", Uuid::new_v4()),
+                        role: ChatRole::User,
+                        parts: vec![MessagePart::Text(format!(
+                            "[UserPromptSubmit hook]\n{extra}"
+                        ))],
+                        attachments: Vec::new(),
+                        ui_submission: None,
+                        pending: false,
+                        fallback_service_name: None,
+                        status_note: true,
+                        responses_id: None,
+                        timestamp_epoch_ms: 0,
+                        stat: None,
+                        created_files: Vec::new(),
+                    };
+                    request_history.push(note);
+                }
+            }
+        }
+
         while next_iteration < max_tool_iterations {
             let iteration = next_iteration;
             next_iteration += 1;
@@ -1138,7 +1263,7 @@ impl ChatTurnEngine {
                 &target_cand.service,
                 &target_cand.credentials,
             );
-            let compaction = PromptBudgetArbitrator::compact_history_if_needed(
+            let mut compaction = PromptBudgetArbitrator::compact_history_if_needed(
                 &request_history,
                 focused_prompt
                     .as_deref()
@@ -1149,6 +1274,36 @@ impl ChatTurnEngine {
                 target_is_local,
             );
             if compaction.compacted {
+                if let Some(hooks) = options.hooks {
+                    let dec = hooks
+                        .on_pre_compact("proactive", compaction.estimated_tokens_before, ctx_window)
+                        .await;
+                    if !dec.allow {
+                        let note = dec
+                            .block_reason
+                            .unwrap_or_else(|| "Compaction vetoed by PreCompact hook.".into());
+                        warn!(reason = %note, "PreCompact hook declined proactive compaction");
+                        compaction.compacted = false;
+                        compaction.checkpoint = None;
+                        compaction.messages = request_history.clone();
+                    }
+                }
+            }
+            if compaction.compacted {
+                if let Some(ref sum_input) = compaction.llm_summary_input
+                    && !effective_dry_run
+                    && let Some(upgraded) = self
+                        .try_llm_compaction_summary(
+                            target_cand,
+                            sum_input,
+                            ctx_window,
+                            target_is_local,
+                            cancel_rx,
+                        )
+                        .await
+                {
+                    crate::compaction::apply_upgraded_summary(&mut compaction, upgraded);
+                }
                 info!(
                     ctx_window = ctx_window,
                     before = compaction.estimated_tokens_before,
@@ -1295,7 +1450,7 @@ impl ChatTurnEngine {
                         let active_ctx = reported_ctx
                             .map(|reported| active_ctx.min(reported))
                             .unwrap_or(active_ctx);
-                        let recovery = PromptBudgetArbitrator::compact_for_context_overflow(
+                        let mut recovery = PromptBudgetArbitrator::compact_for_context_overflow(
                             &request_history,
                             effective_system_prompt.as_deref(),
                             &schemas,
@@ -1307,6 +1462,32 @@ impl ChatTurnEngine {
                         {
                             emit(events_tx, TurnEvent::Failed(e.to_string()));
                             return Err(e);
+                        }
+                        if let Some(hooks) = options.hooks {
+                            let _ = hooks
+                                .on_pre_compact(
+                                    "overflow",
+                                    recovery.estimated_tokens_before,
+                                    active_ctx,
+                                )
+                                .await;
+                        }
+                        if let Some(ref sum_input) = recovery.llm_summary_input
+                            && !effective_dry_run
+                            && let Some(upgraded) = self
+                                .try_llm_compaction_summary(
+                                    active_cand,
+                                    sum_input,
+                                    active_ctx,
+                                    crate::catalog::is_local_endpoint(
+                                        &active_cand.service,
+                                        &active_cand.credentials,
+                                    ),
+                                    cancel_rx,
+                                )
+                                .await
+                        {
+                            crate::compaction::apply_upgraded_summary(&mut recovery, upgraded);
                         }
                         warn!(
                             attempt = overflow_recovery_attempts,
@@ -1659,6 +1840,40 @@ impl ChatTurnEngine {
                 ) > 0
                 {
                     continue;
+                }
+                if let Some(hooks) = options.hooks
+                    && stop_hook_continuations < MAX_STOP_HOOK_CONTINUATIONS
+                {
+                    let dec = hooks.on_stop(&resp.text, total_turn_tool_calls).await;
+                    if !dec.allow {
+                        stop_hook_continuations += 1;
+                        let reason = dec.block_reason.unwrap_or_else(|| {
+                            "Stop hook requested continuation before finishing.".into()
+                        });
+                        let cont_msg = ChatMessage {
+                            id: format!("hook-stop-{}", Uuid::new_v4()),
+                            role: ChatRole::User,
+                            parts: vec![MessagePart::Text(format!(
+                                "[Stop hook requested continuation]\n{reason}"
+                            ))],
+                            attachments: Vec::new(),
+                            ui_submission: None,
+                            pending: false,
+                            fallback_service_name: None,
+                            status_note: false,
+                            responses_id: None,
+                            timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                            stat: None,
+                            created_files: Vec::new(),
+                        };
+                        working_history.push(cont_msg.clone());
+                        request_history.push(cont_msg);
+                        emit(
+                            events_tx,
+                            TurnEvent::Status("Continuing per Stop hook...".into()),
+                        );
+                        continue;
+                    }
                 }
 
                 let stats = emit_turn_telemetry(
@@ -2066,6 +2281,7 @@ impl ChatTurnEngine {
             }
 
             // A click, its dependent keystrokes and observation must not race, even across turns.
+            total_turn_tool_calls += exec_indices.len();
             let run_batch = async {
                 if !ordered {
                     return join_all(
@@ -2833,6 +3049,112 @@ impl ChatTurnEngine {
             },
         );
         Ok(history.clone())
+    }
+
+    /// Attempts a bounded, non-streaming structured 4-section LLM compaction summary using the
+    /// active candidate. Returns `None` on any error, timeout, cancellation, CLI agent, or tiny
+    /// local window so the caller preserves the deterministic fallback summary.
+    async fn try_llm_compaction_summary(
+        &self,
+        active: &ProviderCandidate,
+        input: &crate::compaction::CompactionSummaryInput,
+        ctx_window: usize,
+        is_local: bool,
+        cancel_rx: Option<&watch::Receiver<bool>>,
+    ) -> Option<String> {
+        if active.service.protocol == crate::catalog::ApiProtocol::CliAgent {
+            return None;
+        }
+        if is_local && ctx_window <= 16_384 {
+            return None;
+        }
+        if cancel_rx.is_some_and(|c| *c.borrow()) {
+            return None;
+        }
+        let free_allowed = !active.credentials.is_free_managed_route
+            || self
+                .free_cloud
+                .as_ref()
+                .is_some_and(|f| f.check_access().is_ok());
+        if !free_allowed {
+            return None;
+        }
+
+        let mut candidate = active.clone();
+        let scale = crate::catalog::ReasoningEffortScale::for_service_and_model(
+            candidate.service.id,
+            &candidate.credentials.model_id,
+        );
+        candidate.credentials.thinking_effort =
+            if scale == crate::catalog::ReasoningEffortScale::MetaMuseSpark13 {
+                "minimal".into()
+            } else {
+                "off".into()
+            };
+
+        let prompt_text = crate::compaction::build_structured_compaction_prompt(input);
+        let msg = ChatMessage {
+            id: format!("compaction-req-{}", Uuid::new_v4()),
+            role: ChatRole::User,
+            parts: vec![MessagePart::Text(prompt_text)],
+            attachments: Vec::new(),
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: false,
+            responses_id: None,
+            timestamp_epoch_ms: 0,
+            stat: None,
+            created_files: Vec::new(),
+        };
+        let sys = "You are a precise conversation-state compactor. Return ONLY the 4-section Markdown checkpoint requested by the user.";
+        let limit = Duration::from_secs(25);
+        let mut active_idx = 0usize;
+        let res = tokio::time::timeout(
+            limit,
+            self.call_with_fallback(
+                std::slice::from_ref(&candidate),
+                &mut active_idx,
+                &[msg],
+                Some(sys),
+                &[],
+                None,
+                Some(limit),
+                false,
+                None,
+                cancel_rx,
+            ),
+        )
+        .await;
+        match res {
+            Ok(Ok((resp, _))) => {
+                if let Some(quota) = &resp.updated_quota
+                    && let Some(pro) = &self.pro
+                {
+                    pro.update_quota_from_response(
+                        active.credentials.is_free_managed_route,
+                        quota,
+                    );
+                }
+                if active.credentials.is_free_managed_route
+                    && let Some(free) = &self.free_cloud
+                {
+                    let out_tok = resp.usage.output_tokens.unwrap_or_default().max(0);
+                    free.adopt_quota(
+                        resp.updated_quota.as_ref(),
+                        out_tok,
+                        Utc::now().timestamp_millis(),
+                    );
+                }
+                let trimmed = resp.text.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            _ => None,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

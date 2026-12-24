@@ -596,7 +596,7 @@ mod tests {
     #[test]
     fn fresh_db_creates_v5_schema() {
         let (dir, store) = fresh_store("gestu-pm-fresh-v5");
-        assert_eq!(user_version(&store), 6);
+        assert_eq!(user_version(&store), 7);
         for table in [
             "conversationEntity",
             "messageEntity",
@@ -633,7 +633,7 @@ mod tests {
         drop(store);
         let db_path = dir.join("conversations.db");
         let store = ConversationStore::open(&db_path, HEX_KEY).expect("open & migrate v5->v6");
-        assert_eq!(user_version(&store), 6);
+        assert_eq!(user_version(&store), 7);
         let reopened = store.get_work_task("t1").unwrap().expect("task preserved");
         assert_eq!(reopened.pushed_at, None);
         assert!(store.mark_work_task_pushed("t1", 1234).unwrap());
@@ -684,7 +684,7 @@ mod tests {
         }
 
         let store = ConversationStore::open(&db_path, hex_key).expect("open & migrate v4->v5");
-        assert_eq!(user_version(&store), 6);
+        assert_eq!(user_version(&store), 7);
         assert!(table_exists(&store, "projectEntity"));
         assert!(table_exists(&store, "workTaskEntity"));
 
@@ -700,7 +700,7 @@ mod tests {
         // Idempotent reopen stays v6 and intact.
         drop(store);
         let reopened = ConversationStore::open(&db_path, hex_key).expect("reopen v6");
-        assert_eq!(user_version(&reopened), 6);
+        assert_eq!(user_version(&reopened), 7);
         assert_eq!(
             reopened.get_conversation("c1").unwrap().unwrap().title,
             "V4 Chat"

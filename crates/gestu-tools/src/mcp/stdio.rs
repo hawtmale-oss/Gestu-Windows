@@ -11,8 +11,10 @@ use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::mcp::models::{
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpCallToolResult, McpListToolsResult,
-    McpToolInfo,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpCallToolResult, McpGetPromptResult,
+    McpInitializeResult, McpListPromptsResult, McpListResourceTemplatesResult,
+    McpListResourcesResult, McpListToolsResult, McpPrompt, McpReadResourceResult, McpResource,
+    McpResourceTemplate, McpServerCapabilities, McpToolInfo,
 };
 use crate::registry::AttachToJobFn;
 
@@ -30,6 +32,7 @@ pub struct StdioMcpSession {
     pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<JsonRpcResponse>>>>,
     stderr_logs: Arc<std::sync::Mutex<VecDeque<String>>>,
     reader_tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
+    capabilities: Mutex<McpServerCapabilities>,
     closed: Arc<AtomicBool>,
     next_id: AtomicU64,
 }
@@ -40,7 +43,7 @@ impl StdioMcpSession {
         args: &[String],
         env: &BTreeMap<String, String>,
     ) -> Result<Self, String> {
-        Self::spawn_with_job(command, args, env, None).await
+        Self::spawn_with_job_and_cwd(command, args, env, None, None).await
     }
 
     pub async fn spawn_with_job(
@@ -49,6 +52,16 @@ impl StdioMcpSession {
         env: &BTreeMap<String, String>,
         attach_child_pid: Option<&AttachToJobFn>,
     ) -> Result<Self, String> {
+        Self::spawn_with_job_and_cwd(command, args, env, attach_child_pid, None).await
+    }
+
+    pub async fn spawn_with_job_and_cwd(
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+        attach_child_pid: Option<&AttachToJobFn>,
+        cwd: Option<&str>,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new(command);
         cmd.args(args)
             .envs(env)
@@ -56,6 +69,9 @@ impl StdioMcpSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.current_dir(dir);
+        }
         #[cfg(windows)]
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
@@ -131,9 +147,14 @@ impl StdioMcpSession {
             pending,
             stderr_logs,
             reader_tasks: std::sync::Mutex::new(vec![stdout_task, stderr_task]),
+            capabilities: Mutex::new(McpServerCapabilities::default()),
             closed,
             next_id: AtomicU64::new(1),
         })
+    }
+
+    pub async fn capabilities(&self) -> McpServerCapabilities {
+        self.capabilities.lock().await.clone()
     }
 
     pub fn child_pid(&self) -> Option<u32> {
@@ -154,7 +175,7 @@ impl StdioMcpSession {
     }
 
     pub async fn initialize(&self) -> Result<(), String> {
-        let _ = self
+        let res = self
             .send_request(
                 "initialize",
                 Some(json!({
@@ -165,6 +186,11 @@ impl StdioMcpSession {
                 Duration::from_secs(60),
             )
             .await?;
+        if let Some(result) = res.result.as_ref()
+            && let Ok(init) = serde_json::from_value::<McpInitializeResult>(result.clone())
+        {
+            *self.capabilities.lock().await = init.capabilities;
+        }
 
         let notif = JsonRpcNotification {
             jsonrpc: "2.0",
@@ -180,13 +206,131 @@ impl StdioMcpSession {
     }
 
     pub async fn list_tools(&self) -> Result<Vec<McpToolInfo>, String> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..20 {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let res = self
+                .send_request("tools/list", Some(params), Duration::from_secs(60))
+                .await?;
+            let val = res.result.unwrap_or_else(|| json!({ "tools": [] }));
+            let parsed: McpListToolsResult = serde_json::from_value(val)
+                .map_err(|e| format!("Invalid tools/list payload: {e}"))?;
+            all.extend(parsed.tools);
+            match parsed.next_cursor.filter(|c| !c.trim().is_empty()) {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(all)
+    }
+
+    pub async fn list_resources(&self) -> Result<Vec<McpResource>, String> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..20 {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let res = self
+                .send_request("resources/list", Some(params), Duration::from_secs(60))
+                .await?;
+            if let Some(err) = res.error {
+                return Err(format!("MCP error {}: {}", err.code, err.message));
+            }
+            let val = res.result.unwrap_or_else(|| json!({ "resources": [] }));
+            let parsed: McpListResourcesResult = serde_json::from_value(val)
+                .map_err(|e| format!("Invalid resources/list payload: {e}"))?;
+            all.extend(parsed.resources);
+            match parsed.next_cursor.filter(|c| !c.trim().is_empty()) {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(all)
+    }
+
+    pub async fn list_resource_templates(&self) -> Result<Vec<McpResourceTemplate>, String> {
         let res = self
-            .send_request("tools/list", Some(json!({})), Duration::from_secs(60))
+            .send_request(
+                "resources/templates/list",
+                Some(json!({})),
+                Duration::from_secs(60),
+            )
             .await?;
-        let val = res.result.unwrap_or_else(|| json!({ "tools": [] }));
-        let parsed: McpListToolsResult =
-            serde_json::from_value(val).map_err(|e| format!("Invalid tools/list payload: {e}"))?;
-        Ok(parsed.tools)
+        if let Some(err) = res.error {
+            return Err(format!("MCP error {}: {}", err.code, err.message));
+        }
+        let val = res
+            .result
+            .unwrap_or_else(|| json!({ "resourceTemplates": [] }));
+        let parsed: McpListResourceTemplatesResult = serde_json::from_value(val)
+            .map_err(|e| format!("Invalid resources/templates/list payload: {e}"))?;
+        Ok(parsed.resource_templates)
+    }
+
+    pub async fn read_resource(&self, uri: &str) -> Result<McpReadResourceResult, String> {
+        let res = self
+            .send_request(
+                "resources/read",
+                Some(json!({ "uri": uri })),
+                Duration::from_secs(60),
+            )
+            .await?;
+        if let Some(err) = res.error {
+            return Err(format!("MCP error {}: {}", err.code, err.message));
+        }
+        let val = res.result.unwrap_or_else(|| json!({ "contents": [] }));
+        serde_json::from_value(val).map_err(|e| format!("Invalid resources/read result: {e}"))
+    }
+
+    pub async fn list_prompts(&self) -> Result<Vec<McpPrompt>, String> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..20 {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let res = self
+                .send_request("prompts/list", Some(params), Duration::from_secs(60))
+                .await?;
+            if let Some(err) = res.error {
+                return Err(format!("MCP error {}: {}", err.code, err.message));
+            }
+            let val = res.result.unwrap_or_else(|| json!({ "prompts": [] }));
+            let parsed: McpListPromptsResult = serde_json::from_value(val)
+                .map_err(|e| format!("Invalid prompts/list payload: {e}"))?;
+            all.extend(parsed.prompts);
+            match parsed.next_cursor.filter(|c| !c.trim().is_empty()) {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(all)
+    }
+
+    pub async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<McpGetPromptResult, String> {
+        let res = self
+            .send_request(
+                "prompts/get",
+                Some(json!({ "name": name, "arguments": arguments })),
+                Duration::from_secs(60),
+            )
+            .await?;
+        if let Some(err) = res.error {
+            return Err(format!("MCP error {}: {}", err.code, err.message));
+        }
+        let val = res.result.unwrap_or_else(|| json!({ "messages": [] }));
+        serde_json::from_value(val).map_err(|e| format!("Invalid prompts/get result: {e}"))
     }
 
     pub async fn call_tool(&self, name: &str, args: Value) -> Result<McpCallToolResult, String> {

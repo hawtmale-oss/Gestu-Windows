@@ -911,7 +911,41 @@ pub fn build_anthropic_messages(messages: &[ChatMessage]) -> Vec<AnthropicMessag
             },
         );
     }
-    out
+    // Anthropic requires strictly alternating `user` / `assistant` turns. Merge consecutive
+    // `user` messages (e.g. compaction summary + real user turn, or tool_result + inline image /
+    // steering / peer note) into a single content-block array.
+    let mut merged: Vec<AnthropicMessage> = Vec::with_capacity(out.len());
+    for msg in out {
+        if msg.role == "user"
+            && let Some(prev) = merged.last_mut()
+            && prev.role == "user"
+        {
+            let mut combined = content_to_anthropic_blocks(std::mem::replace(
+                &mut prev.content,
+                Value::Null,
+            ));
+            combined.extend(content_to_anthropic_blocks(msg.content));
+            prev.content = Value::Array(combined);
+        } else {
+            merged.push(msg);
+        }
+    }
+    merged
+}
+
+fn content_to_anthropic_blocks(content: Value) -> Vec<Value> {
+    match content {
+        Value::Array(arr) => arr,
+        Value::String(s) => {
+            if s.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({ "type": "text", "text": s })]
+            }
+        }
+        Value::Null => Vec::new(),
+        other => vec![other],
+    }
 }
 
 fn to_anthropic_content_blocks(

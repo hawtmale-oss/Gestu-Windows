@@ -399,21 +399,16 @@ pub fn render_general(
                         "Autonomous Execution Without Confirmation"
                     },
                     if full_access {
-                        "Full Access can skip prompts for file changes, desktop actions and email. Background PowerShell still requires separate permission in Tools."
+                        "Auto-approves all permissions (shell commands, desktop actions, file edits, MCP, and safety reviews) except deleting files."
                     } else if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::FullAccessMode) {
-                        "Full-Access Mode (Turbo) requires Gestu Pro. Activate a licence or upgrade in Settings → Account."
+                        "Full-Access Mode requires Gestu Pro. Activate a licence or upgrade in Settings → Account."
                     } else {
-                        "Recommended OFF for day-to-day work. Turn on only when you explicitly want autonomous execution."
+                        "Recommended OFF for day-to-day work. Turn on to auto-approve all permissions except deleting files."
                     },
                     full_access,
                     palette,
                     move |_, cx| {
-                        let next = !full_access;
-                        if next && c_full.is_feature_locked(gestu_llm::pro::ProFeature::FullAccessMode) {
-                            c_full.notify_feature_locked(gestu_llm::pro::ProFeature::FullAccessMode);
-                        } else {
-                            c_full.settings.set_full_access_mode(next);
-                        }
+                        crate::state::set_pm_turbo(&c_full, !full_access);
                         cx.refresh_windows();
                     },
                 ))

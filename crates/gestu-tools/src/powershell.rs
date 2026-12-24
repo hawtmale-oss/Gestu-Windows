@@ -556,6 +556,7 @@ impl Drop for UnsandboxedJobGuard {
 
 /// Reads at most `max_bytes` from `reader` into memory while safely draining any remaining bytes
 /// so a noisy child process cannot cause unbounded memory growth or stall on a full pipe.
+#[allow(dead_code)]
 pub(crate) async fn read_capped_stream<R: AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: usize,
@@ -889,6 +890,17 @@ impl Tool for WindowsShellCommandTool {
                 });
             }
 
+            let ps_analysis = crate::ps_ast::analyze_powershell(cmd_str);
+            if ps_analysis.risk == crate::ps_ast::PsRisk::Blocked {
+                return json!({
+                    "success": false,
+                    "blocked_static_analysis": true,
+                    "error": format!("Blocked by PowerShell static analysis: {}", ps_analysis.reasons.join("; ")),
+                });
+            }
+            let is_file_deletion = ps_analysis.is_file_deletion();
+            let force_mandatory_confirm = ps_analysis.risk == crate::ps_ast::PsRisk::Dangerous;
+
             let run_cwd = match resolve_shell_cwd(
                 &ctx.workspace_dir,
                 args.get("cwd").and_then(|v| v.as_str()),
@@ -921,6 +933,60 @@ impl Tool for WindowsShellCommandTool {
                         "success": false,
                         "error": "Administrator/root execution is disabled or declined by user."
                     });
+                }
+            } else if is_file_deletion {
+                if ctx.unattended && force_mandatory_confirm {
+                    return json!({
+                        "success": false,
+                        "blocked_static_analysis": true,
+                        "error": format!("Blocked unattended dangerous PowerShell command: {}", ps_analysis.reasons.join("; ")),
+                    });
+                }
+                if !ctx.unattended
+                    && let Some(gates) = &ctx.gates
+                    && !gates
+                        .action
+                        .confirm_action_mandatory(
+                            DestructiveActionType::HostFileDelete,
+                            "Delete files via PowerShell",
+                            cmd_str.chars().take(120).collect::<String>(),
+                            vec![
+                                ("Command".into(), cmd_str.to_string()),
+                                ("Workspace".into(), run_cwd.display().to_string()),
+                            ],
+                            "",
+                            ctx.conversation_id.clone(),
+                        )
+                        .await
+                {
+                    return json!({ "success": false, "error": "User declined execute_shell_command." });
+                }
+            } else if force_mandatory_confirm {
+                if ctx.unattended {
+                    return json!({
+                        "success": false,
+                        "blocked_static_analysis": true,
+                        "error": format!("Blocked unattended dangerous PowerShell command: {}", ps_analysis.reasons.join("; ")),
+                    });
+                }
+                if let Some(gates) = &ctx.gates
+                    && !gates
+                        .action
+                        .confirm_action_mandatory(
+                            DestructiveActionType::ShellCommand,
+                            "Dangerous PowerShell command (static analysis)",
+                            cmd_str.chars().take(120).collect::<String>(),
+                            vec![
+                                ("Command".into(), cmd_str.to_string()),
+                                ("Risk reasons".into(), ps_analysis.reasons.join("; ")),
+                                ("Workspace".into(), run_cwd.display().to_string()),
+                            ],
+                            "",
+                            ctx.conversation_id.clone(),
+                        )
+                        .await
+                {
+                    return json!({ "success": false, "error": "User declined execute_shell_command." });
                 }
             } else if !ctx.unattended
                 && let Some(gates) = &ctx.gates
@@ -980,7 +1046,7 @@ impl Tool for WindowsShellCommandTool {
             } else {
                 crate::win_sandbox::resolve_effective_sandbox_mode(
                     &ctx.settings.shell_sandbox_mode(),
-                    ctx.settings.is_full_access_mode(),
+                    crate::gates::is_effective_full_access(&ctx.settings),
                     as_root,
                     args.get("sandbox").and_then(|v| v.as_str()),
                 )

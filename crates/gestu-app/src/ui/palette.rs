@@ -94,7 +94,7 @@ pub const ROUTE_ENTRIES: [(AppRoute, &str, &str); 7] = [
     (AppRoute::Chat, "Chat", "Ctrl+1"),
     (AppRoute::Today, "Today", "Ctrl+2"),
     (AppRoute::Studio, "Studio", "Ctrl+3"),
-    (AppRoute::Harness, "Harness", "Ctrl+4"),
+    (AppRoute::Harness, "Files", "Ctrl+4"),
     (AppRoute::Projects, "Projects", "Ctrl+7"),
     (AppRoute::Ledger, "Ledger", "Ctrl+5"),
     (AppRoute::Settings, "Settings", "Ctrl+,"),

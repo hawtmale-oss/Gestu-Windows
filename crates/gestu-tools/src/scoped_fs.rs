@@ -441,12 +441,14 @@ pub(crate) async fn confirm_fs_write(
 #[derive(Clone, Default)]
 pub(crate) struct FsResolverSlot {
     resolver: Option<ScopedHostFileResolver>,
+    observations: Option<Arc<crate::harness::FileObservationTracker>>,
 }
 
 impl FsResolverSlot {
     pub(crate) fn with_roots(roots: Vec<PathBuf>) -> Self {
         Self {
             resolver: Some(ScopedHostFileResolver::new_with_roots(roots)),
+            observations: None,
         }
     }
 
@@ -454,6 +456,24 @@ impl FsResolverSlot {
         self.resolver
             .clone()
             .unwrap_or_else(|| ScopedHostFileResolver::new(ctx.settings.clone()))
+    }
+
+    pub(crate) fn observe_bytes(&self, path: &Path, bytes: &[u8]) {
+        if let Some(obs) = &self.observations {
+            obs.observe_bytes(path, bytes);
+        }
+    }
+
+    pub(crate) fn observe_file(&self, path: &Path) {
+        if let Some(obs) = &self.observations {
+            let _ = obs.observe_file(path);
+        }
+    }
+
+    pub(crate) fn forget(&self, path: &Path) {
+        if let Some(obs) = &self.observations {
+            obs.forget(path);
+        }
     }
 }
 
@@ -906,6 +926,7 @@ impl Tool for FsReadTool {
             let Ok(bytes) = fs::read(&resolved.path) else {
                 return Value::String("Error: failed to read file.".into());
             };
+            self.slot.observe_bytes(&resolved.path, &bytes);
             let file_name = resolved.path.file_name().and_then(|s| s.to_str());
             let (text, header_suffix) =
                 if gestu_llm::documents::is_supported_document(file_name, "") {
@@ -1437,6 +1458,8 @@ impl Tool for FsWriteTool {
             };
             match write.and_then(|mut file| file.write_all(final_content.as_bytes())) {
                 Ok(()) => {
+                    self.slot
+                        .observe_bytes(&resolved.path, final_content.as_bytes());
                     let size_bytes = final_content.len() as u64;
                     let name = resolved
                         .path
@@ -1701,6 +1724,8 @@ impl Tool for FsEditTool {
             };
             match fs::write(&resolved.path, to_write.as_bytes()) {
                 Ok(()) => {
+                    self.slot
+                        .observe_bytes(&resolved.path, to_write.as_bytes());
                     let loc = first_changed_line
                         .map(|l| format!(" near line {l}"))
                         .unwrap_or_default();
@@ -1856,11 +1881,15 @@ impl Tool for FsMoveTool {
                 let _ = fs::create_dir_all(p);
             }
             match fs::rename(&src.path, &dst.path) {
-                Ok(()) => Value::String(format!(
-                    "Moved {} -> {}",
-                    src.path.display(),
-                    dst.path.display()
-                )),
+                Ok(()) => {
+                    self.slot.forget(&src.path);
+                    self.slot.observe_file(&dst.path);
+                    Value::String(format!(
+                        "Moved {} -> {}",
+                        src.path.display(),
+                        dst.path.display()
+                    ))
+                }
                 Err(e) => Value::String(format!("Error moving path: {e}")),
             }
         })
@@ -1939,7 +1968,10 @@ impl Tool for FsDeleteTool {
                 }
             } else {
                 match fs::remove_file(&resolved.path) {
-                    Ok(()) => Value::String(format!("Deleted {}", resolved.path.display())),
+                    Ok(()) => {
+                        self.slot.forget(&resolved.path);
+                        Value::String(format!("Deleted {}", resolved.path.display()))
+                    }
                     Err(e) => Value::String(format!("Error deleting file: {e}")),
                 }
             }
@@ -1969,6 +2001,7 @@ pub fn scoped_fs_tools_with_roots(roots: Vec<PathBuf>) -> Vec<Arc<dyn Tool>> {
     let resolver = ScopedHostFileResolver::new_with_roots(roots);
     let slot = || FsResolverSlot {
         resolver: Some(resolver.clone()),
+        observations: None,
     };
     vec![
         Arc::new(FsListTool { slot: slot() }) as Arc<dyn Tool>,
@@ -1989,9 +2022,17 @@ pub fn scoped_fs_tools_with_roots(roots: Vec<PathBuf>) -> Vec<Arc<dyn Tool>> {
 /// `ToolRegistry::with_context` so a per-dispatch registry's fs tools resolve relative
 /// paths against that dispatch's `workspace_dir` without rebuilding the other tools.
 pub fn reroot_scoped_fs_tools(tools: &[Arc<dyn Tool>], root: &Path) -> Vec<Arc<dyn Tool>> {
-    let resolver = ScopedHostFileResolver::new_with_roots(vec![root.to_path_buf()]);
+    reroot_scoped_fs_tools_with_observations(tools, Some(root), None)
+}
+
+pub fn reroot_scoped_fs_tools_with_observations(
+    tools: &[Arc<dyn Tool>],
+    root: Option<&Path>,
+    observations: Option<Arc<crate::harness::FileObservationTracker>>,
+) -> Vec<Arc<dyn Tool>> {
     let slot = FsResolverSlot {
-        resolver: Some(resolver),
+        resolver: root.map(|r| ScopedHostFileResolver::new_with_roots(vec![r.to_path_buf()])),
+        observations: observations.clone(),
     };
     tools
         .iter()
@@ -2007,6 +2048,12 @@ pub fn reroot_scoped_fs_tools(tools: &[Arc<dyn Tool>], root: &Path) -> Vec<Arc<d
                 "fs_mkdir" => Arc::new(FsMkdirTool { slot: slot.clone() }),
                 "fs_move" => Arc::new(FsMoveTool { slot: slot.clone() }),
                 "fs_delete" => Arc::new(FsDeleteTool { slot: slot.clone() }),
+                "apply_patch" => match &observations {
+                    Some(obs) => Arc::new(crate::patch_tool::PatchTool::with_observations(
+                        Arc::clone(obs),
+                    )),
+                    None => Arc::clone(tool),
+                },
                 other => crate::documents::reroot_document_tool(other, &slot)
                     .unwrap_or_else(|| Arc::clone(tool)),
             }

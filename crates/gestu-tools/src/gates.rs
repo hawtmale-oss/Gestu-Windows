@@ -83,6 +83,9 @@ pub struct DestructiveActionRequest {
     pub details: Vec<(String, String)>,
     pub destination: String,
     pub conversation_id: Option<String>,
+    /// Whether this specific prompt supports "Allow for session" (always `false` for
+    /// `confirm_action_mandatory` and one-shot action types like `HostFileDelete`).
+    pub allows_session_consent: bool,
 }
 
 impl DestructiveActionRequest {
@@ -230,37 +233,17 @@ pub struct ActionConfirmationGate {
     notify_rx: watch::Receiver<u64>,
     timeout: Duration,
     wakeup: Option<ApprovalWakeupFn>,
+    on_permission_hook: std::sync::Mutex<Option<PermissionHookFn>>,
 }
 
+pub type PermissionHookFn = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
 /// Extracts a safe command prefix (binary + optional subcommand, e.g. `"cargo test"`,
-/// `"git status"`, `"pytest"`) for session-wide shell allowlisting. Returns `None` if the
-/// command contains shell chaining/redirection operators so allowing `"cargo test"` never
-/// silently permits `"cargo test; rm -rf ..."`.
+/// `"git status"`, `"pytest"`) for session-wide shell allowlisting. Delegates to the
+/// fail-closed PowerShell AST analyzer so pipelines, redirections, subexpressions, backtick
+/// escapes, or dangerous commands can never be session-cached.
 pub fn safe_shell_session_prefix(command: &str) -> Option<String> {
-    let trimmed = command.trim();
-    if trimmed.is_empty()
-        || trimmed.contains(';')
-        || trimmed.contains('|')
-        || trimmed.contains('&')
-        || trimmed.contains('>')
-        || trimmed.contains('<')
-        || trimmed.contains("$(")
-        || trimmed.contains('`')
-        || trimmed.contains('\n')
-    {
-        return None;
-    }
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-    let first = parts.first()?.to_ascii_lowercase();
-    if matches!(
-        first.as_str(),
-        "cargo" | "git" | "npm" | "npx" | "pnpm" | "yarn" | "bun" | "dotnet" | "go" | "uv" | "pip"
-    ) && let Some(sub) = parts.get(1)
-        && !sub.starts_with('-')
-    {
-        return Some(format!("{first} {}", sub.to_ascii_lowercase()));
-    }
-    Some(first)
+    crate::ps_ast::safe_session_prefix(command)
 }
 
 impl ActionConfirmationGate {
@@ -276,6 +259,13 @@ impl ActionConfirmationGate {
             notify_rx: rx,
             timeout: DEFAULT_GATE_TIMEOUT,
             wakeup,
+            on_permission_hook: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn set_permission_hook(&self, hook: PermissionHookFn) {
+        if let Ok(mut g) = self.on_permission_hook.lock() {
+            *g = Some(hook);
         }
     }
 
@@ -285,16 +275,34 @@ impl ActionConfirmationGate {
         command_hint: Option<&str>,
     ) -> bool {
         if action_type == DestructiveActionType::ShellCommand {
-            if let Some(cmd) = command_hint
-                && let Some(prefix) = safe_shell_session_prefix(cmd)
-            {
-                return self
-                    .session_allowed_shell_prefixes
+            if let Some(cmd) = command_hint {
+                let analysis = crate::ps_ast::analyze_powershell(cmd);
+                if analysis.risk >= crate::ps_ast::PsRisk::Dangerous || analysis.is_file_deletion()
+                {
+                    return false;
+                }
+                if self
+                    .session_allowed_types
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .contains(&prefix);
+                    .contains(&DestructiveActionType::ShellCommand)
+                {
+                    return true;
+                }
+                if let Some(prefix) = safe_shell_session_prefix(cmd) {
+                    return self
+                        .session_allowed_shell_prefixes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&prefix);
+                }
+                return false;
             }
-            return false;
+            return self
+                .session_allowed_types
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&DestructiveActionType::ShellCommand);
         }
         self.session_allowed_types
             .lock()
@@ -314,38 +322,46 @@ impl ActionConfirmationGate {
     }
 
     /// Approves `request_id` AND remembers the permission for the remainder of this session:
-    /// - For shell commands without chaining/redirection, remembers the binary/subcommand prefix
-    ///   (e.g. `cargo test`).
-    /// - For file writes / browser actions / MCP writes, remembers that `DestructiveActionType`.
+    /// - For shell commands, remembers `DestructiveActionType::ShellCommand` so subsequent
+    ///   non-dangerous, non-deleting PowerShell commands (including pipelines/multiline scripts)
+    ///   proceed without re-prompting, while dangerous/file-deleting commands still ask.
+    /// - For file writes / browser actions / desktop control / MCP writes, remembers that
+    ///   `DestructiveActionType`.
     /// - Destructive deletions and outbound emails stay per-call (approves this request only).
     pub fn respond_allow_session(&self, request_id: u64) -> bool {
         let Some(slot) = take_pending(&self.pending, request_id, |r| r.id) else {
             return false;
         };
-        match slot.request.action_type {
-            DestructiveActionType::ShellCommand => {
-                let cmd = slot
-                    .request
-                    .details
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("command"))
-                    .map(|(_, v)| v.as_str())
-                    .unwrap_or(slot.request.target_name.as_str());
-                if let Some(prefix) = safe_shell_session_prefix(cmd) {
-                    self.session_allowed_shell_prefixes
+        if slot.request.allows_session_consent {
+            match slot.request.action_type {
+                DestructiveActionType::ShellCommand => {
+                    self.session_allowed_types
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(prefix);
+                        .insert(DestructiveActionType::ShellCommand);
+                    let cmd = slot
+                        .request
+                        .details
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("command"))
+                        .map(|(_, v)| v.as_str())
+                        .unwrap_or(slot.request.target_name.as_str());
+                    if let Some(prefix) = safe_shell_session_prefix(cmd) {
+                        self.session_allowed_shell_prefixes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(prefix);
+                    }
                 }
-            }
-            kind if !kind.allows_session_consent() => {
-                // High-impact irreversible actions never auto-allow for the entire session.
-            }
-            other => {
-                self.session_allowed_types
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(other);
+                kind if !kind.allows_session_consent() => {
+                    // High-impact irreversible actions never auto-allow for the entire session.
+                }
+                other => {
+                    self.session_allowed_types
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(other);
+                }
             }
         }
         bump_notify(&self.notify_tx);
@@ -359,6 +375,10 @@ impl ActionConfirmationGate {
     }
 
     pub fn is_confirmation_required(&self, action_type: DestructiveActionType) -> bool {
+        // File deletion ALWAYS requires explicit confirmation, even in Full Access / Turbo mode.
+        if action_type == DestructiveActionType::HostFileDelete {
+            return true;
+        }
         if is_effective_full_access(&self.settings) {
             return false;
         }
@@ -442,16 +462,23 @@ impl ActionConfirmationGate {
         }
 
         let id = fresh_request_id();
+        let title_str: String = title.into();
         let req = DestructiveActionRequest {
             id,
             action_type,
-            title: title.into(),
-            target_name: target_str,
+            title: title_str.clone(),
+            target_name: target_str.clone(),
             details,
             destination: destination.into(),
             conversation_id,
+            allows_session_consent: action_type.allows_session_consent(),
         };
         let summary = format!("Approval needed: {} — {}", req.title, req.target_name);
+        if let Ok(g) = self.on_permission_hook.lock()
+            && let Some(hook) = g.as_ref()
+        {
+            hook("PermissionRequest", &title_str, &target_str);
+        }
         let (tx, rx) = oneshot::channel();
         enqueue_pending(&self.pending, PendingSlot { request: req, tx });
         bump_notify(&self.notify_tx);
@@ -493,9 +520,10 @@ impl ActionConfirmationGate {
             .unwrap_or(false)
     }
 
-    /// Always prompts the user for explicit interactive approval, bypassing `full_access_mode`
-    /// and session allowlists. Used for irreversible destructive actions such as purging
-    /// browser profiles (cookies, logins, storage, and profile data on disk).
+    /// Prompts the user for explicit interactive approval, bypassing session allowlists.
+    /// When Full Access / Turbo mode is active, all non-file-deletion actions auto-accept;
+    /// `DestructiveActionType::HostFileDelete` (file deletion / browser profile purge)
+    /// ALWAYS prompts interactively even in Full Access / Turbo mode.
     #[allow(clippy::too_many_arguments)]
     pub async fn confirm_action_mandatory(
         &self,
@@ -506,17 +534,30 @@ impl ActionConfirmationGate {
         destination: impl Into<String>,
         conversation_id: Option<String>,
     ) -> bool {
+        if action_type != DestructiveActionType::HostFileDelete
+            && is_effective_full_access(&self.settings)
+        {
+            return true;
+        }
         let id = fresh_request_id();
+        let title_str: String = title.into();
+        let target_str: String = target_name.into();
         let req = DestructiveActionRequest {
             id,
             action_type,
-            title: title.into(),
-            target_name: target_name.into(),
+            title: title_str.clone(),
+            target_name: target_str.clone(),
             details,
             destination: destination.into(),
             conversation_id,
+            allows_session_consent: false,
         };
         let summary = format!("Approval needed: {} — {}", req.title, req.target_name);
+        if let Ok(g) = self.on_permission_hook.lock()
+            && let Some(hook) = g.as_ref()
+        {
+            hook("PermissionRequest", &title_str, &target_str);
+        }
         let (tx, rx) = oneshot::channel();
         enqueue_pending(&self.pending, PendingSlot { request: req, tx });
         bump_notify(&self.notify_tx);
@@ -550,6 +591,7 @@ pub struct RootAccessGate {
     notify_rx: watch::Receiver<u64>,
     timeout: Duration,
     wakeup: Option<ApprovalWakeupFn>,
+    on_permission_hook: std::sync::Mutex<Option<PermissionHookFn>>,
 }
 
 #[derive(Debug, Clone)]
@@ -569,6 +611,13 @@ impl RootAccessGate {
             notify_rx: rx,
             timeout: DEFAULT_GATE_TIMEOUT,
             wakeup,
+            on_permission_hook: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn set_permission_hook(&self, hook: PermissionHookFn) {
+        if let Ok(mut g) = self.on_permission_hook.lock() {
+            *g = Some(hook);
         }
     }
 
@@ -653,6 +702,11 @@ impl RootAccessGate {
             id,
             command: command.to_string(),
         };
+        if let Ok(g) = self.on_permission_hook.lock()
+            && let Some(hook) = g.as_ref()
+        {
+            hook("PermissionRequest", "Administrator command", command);
+        }
         let (tx, rx) = oneshot::channel();
         lock_queue(&self.pending).push_back(PendingSlot { request: req, tx });
         bump_notify(&self.notify_tx);
@@ -1532,7 +1586,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_allowance_permits_safe_prefix_and_blocks_chained_commands() {
+    async fn session_allowance_permits_shell_commands_and_still_blocks_dangerous_or_delete() {
         assert_eq!(
             safe_shell_session_prefix("cargo test -p gestu-llm"),
             Some("cargo test".into())
@@ -1553,41 +1607,119 @@ mod tests {
             g.confirm_action(
                 DestructiveActionType::ShellCommand,
                 "Execute PowerShell command",
-                "cargo test -p gestu-tools",
-                vec![("Command".into(), "cargo test -p gestu-tools".into())],
+                "Get-ChildItem | Select-Object Name",
+                vec![("Command".into(), "Get-ChildItem | Select-Object Name".into())],
                 "",
                 None,
             )
             .await
         });
         wait_for_count(|| gate.pending_count(), 1, "shell queued").await;
+        assert!(gate.current_pending().unwrap().allows_session_consent);
         assert!(gate.respond_allow_session(gate.pending_queue()[0].id));
         assert!(await_within(&mut h, "session-approved").await);
 
-        // Subsequent `cargo test ...` auto-approves immediately with zero prompt.
+        // Subsequent normal PowerShell commands (including pipelines & semicolons) auto-approve.
         assert!(
             gate.confirm_action(
                 DestructiveActionType::ShellCommand,
                 "Execute PowerShell command",
-                "cargo test --workspace",
-                vec![("Command".into(), "cargo test --workspace".into())],
+                "cargo test --workspace; git status | Select-Object -First 5",
+                vec![(
+                    "Command".into(),
+                    "cargo test --workspace; git status | Select-Object -First 5".into(),
+                )],
                 "",
                 None,
             )
             .await
         );
-        // Chained command does NOT inherit session allowance and times out denied.
+        // Dangerous / file-deleting commands STILL do NOT inherit session allowance and time out denied.
         assert!(
             !gate
                 .confirm_action(
                     DestructiveActionType::ShellCommand,
                     "Execute PowerShell command",
-                    "cargo test; whoami",
-                    vec![("Command".into(), "cargo test; whoami".into())],
+                    "Remove-Item -Force foo.txt",
+                    vec![("Command".into(), "Remove-Item -Force foo.txt".into())],
                     "",
                     None,
                 )
                 .await
+        );
+        assert!(
+            !gate
+                .confirm_action(
+                    DestructiveActionType::ShellCommand,
+                    "Execute PowerShell command",
+                    "cargo test; rm -rf /",
+                    vec![("Command".into(), "cargo test; rm -rf /".into())],
+                    "",
+                    None,
+                )
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn full_access_auto_approves_all_except_file_deletion() {
+        let settings = test_settings();
+        settings.set_full_access_mode(true);
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        let gate = Arc::new(
+            ActionConfirmationGate::new(settings, None).with_timeout(Duration::from_millis(80)),
+        );
+
+        // All non-file-deletion actions (both confirm_action and confirm_action_mandatory) auto-approve.
+        for kind in [
+            DestructiveActionType::ShellCommand,
+            DestructiveActionType::HostFileWrite,
+            DestructiveActionType::DesktopControl,
+            DestructiveActionType::McpWrite,
+            DestructiveActionType::EmailSend,
+            DestructiveActionType::FileCopy,
+            DestructiveActionType::Other,
+        ] {
+            assert!(
+                gate.confirm_action(kind, "Action", "target", vec![], "", None)
+                    .await,
+                "{kind:?} should auto-approve in Full Access"
+            );
+            assert!(
+                gate.confirm_action_mandatory(kind, "Mandatory", "target", vec![], "", None)
+                    .await,
+                "{kind:?} mandatory review should auto-approve in Full Access"
+            );
+        }
+
+        // HostFileDelete MUST STILL prompt interactively even in Full Access mode!
+        assert!(
+            !gate
+                .confirm_action(
+                    DestructiveActionType::HostFileDelete,
+                    "Delete file",
+                    "important.txt",
+                    vec![],
+                    "",
+                    None,
+                )
+                .await,
+            "HostFileDelete must still require confirmation in Full Access mode"
+        );
+        assert!(
+            !gate
+                .confirm_action_mandatory(
+                    DestructiveActionType::HostFileDelete,
+                    "Delete file",
+                    "important.txt",
+                    vec![],
+                    "",
+                    None,
+                )
+                .await,
+            "HostFileDelete mandatory must still require confirmation in Full Access mode"
         );
     }
 }

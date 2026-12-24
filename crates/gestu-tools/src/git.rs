@@ -439,6 +439,16 @@ pub fn status_porcelain(repo: &Path) -> Result<Vec<String>, String> {
     Ok(text.lines().map(|l| l.to_string()).collect())
 }
 
+/// Fast tracked-only porcelain status (`--untracked-files=no`), avoiding multi-second scans
+/// across large monorepos containing thousands of untracked build artifacts.
+pub fn status_porcelain_tracked(repo: &Path) -> Result<Vec<String>, String> {
+    let text = git_stdout(
+        repo,
+        &strings_to_args(&["status", "--porcelain", "--untracked-files=no"]),
+    )?;
+    Ok(text.lines().map(|l| l.to_string()).collect())
+}
+
 pub fn untracked_files(repo: &Path) -> Result<Vec<String>, String> {
     Ok(status_porcelain(repo)?
         .iter()

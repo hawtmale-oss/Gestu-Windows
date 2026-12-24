@@ -1531,10 +1531,14 @@ impl Tool for MemoryRecallTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Search active and evicted memories by keyword.".into(),
+            description: "Search active, evicted, and optional daily memories using BM25 ranked full-text search.".into(),
             parameters: json!({
                 "type": "object",
-                "properties": { "query": { "type": "string" } }
+                "properties": {
+                    "query": { "type": "string" },
+                    "include_daily": { "type": "boolean", "description": "Also search daily episodic logs (default false)" },
+                    "limit": { "type": "integer", "description": "Max matches per bucket (default 15, max 50)" }
+                }
             }),
         }
     }
@@ -1548,20 +1552,36 @@ impl Tool for MemoryRecallTool {
                 .get("query")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let all = ctx.memory_store.get_all_memories();
-            let matched: Vec<_> = if q.is_empty() {
-                all
-            } else {
-                all.into_iter()
-                    .filter(|m| {
-                        m.key.to_ascii_lowercase().contains(&q)
-                            || m.content.to_ascii_lowercase().contains(&q)
-                    })
-                    .collect()
-            };
-            json!({ "success": true, "memories": matched })
+                .trim();
+            let include_daily = args
+                .get("include_daily")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(15)
+                .clamp(1, 50);
+            let ranked = ctx
+                .memory_store
+                .search_ranked(q, true, true, include_daily, None, limit);
+            let memories: Vec<_> = ranked.memories.into_iter().map(|h| h.entry).collect();
+            let evicted_matches: Vec<_> = ranked
+                .evicted_matches
+                .into_iter()
+                .map(|h| h.entry)
+                .collect();
+            let daily_matches: Vec<_> =
+                ranked.daily_matches.into_iter().map(|h| h.entry).collect();
+            let total = memories.len() + evicted_matches.len() + daily_matches.len();
+            json!({
+                "success": true,
+                "memories": memories,
+                "evicted_matches": evicted_matches,
+                "daily_matches": daily_matches,
+                "total": total,
+            })
         })
     }
 }
@@ -2396,8 +2416,10 @@ impl Tool for MemorySearchTool {
                 .and_then(|v| v.as_u64())
                 .map(|l| l as usize)
                 .unwrap_or(10);
-            let store = DailyMemoryLogStore::new(ctx.settings.clone());
-            let entries = store.search(query, days, limit, None);
+            let ranked = ctx
+                .memory_store
+                .search_ranked(query, false, false, true, days, limit);
+            let entries: Vec<_> = ranked.daily_matches.into_iter().map(|h| h.entry).collect();
             json!({
                 "success": true,
                 "count": entries.len(),

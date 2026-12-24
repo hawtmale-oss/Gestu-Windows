@@ -898,7 +898,17 @@ impl gestu_tools::subagent::SubagentRunner for CliSubagentRunner {
     ) -> gestu_tools::subagent::SubagentFuture {
         let engine = self.engine.clone();
         let base_reg = self.base_registry.clone();
-        let candidate = self.candidate.clone();
+        let mut candidate = self.candidate.clone();
+        if let Some(m) = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !candidate.credentials.is_managed_route
+            && !candidate.credentials.is_free_managed_route
+            && !matches!(m.to_ascii_lowercase().as_str(), "fast" | "cheap" | "balanced" | "strong")
+        {
+            candidate.credentials.model_id = m.to_string();
+        }
+        if let Some(eff) = req.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            candidate.credentials.thinking_effort = eff.to_string();
+        }
         let data_dir = self.data_dir.clone();
         let timeout_secs = self.timeout_secs;
 
@@ -1026,6 +1036,14 @@ impl gestu_tools::subagent::SubagentRunner for CliSubagentRunner {
                 sys_prompt.push_str("\n\n");
                 sys_prompt.push_str(&ws_inst);
             }
+            let team_id = req.parent_conversation_id.as_deref().unwrap_or("default");
+            let team_block = gestu_tools::team::TeamHub::global().format_team_coordination_block(
+                team_id,
+                &req.agent_id,
+                gestu_tools::subagent::SubagentManager::global(),
+            );
+            sys_prompt.push_str("\n\n");
+            sys_prompt.push_str(&team_block);
 
             let prior_len = req.prior_history.len();
             let mut hist = req.prior_history;
@@ -1071,6 +1089,8 @@ impl gestu_tools::subagent::SubagentRunner for CliSubagentRunner {
                 })
             });
 
+            let mut peer_rx = gestu_tools::subagent::SubagentManager::global()
+                .attach_peer_channel(&req.agent_id);
             let turn = engine
                 .run_turn_with_options(
                     TurnParams {
@@ -1085,6 +1105,7 @@ impl gestu_tools::subagent::SubagentRunner for CliSubagentRunner {
                     Some(&cancel_rx),
                     TurnOptions {
                         dry_run: Some(false),
+                        steering_rx: Some(&mut peer_rx),
                         ..Default::default()
                     },
                 )
@@ -1377,7 +1398,7 @@ fn run_standalone_exec(
             sys_prompt.push_str("\n\n");
             sys_prompt.push_str(&ws_inst);
         }
-        let skill_mgr = SkillManager::new(settings, data_dir.clone(), Some(workspace.clone()));
+        let skill_mgr = SkillManager::new(settings.clone(), data_dir.clone(), Some(workspace.clone()));
         if let Some(skill_sec) = skill_mgr.render_prompt_section_for(Some(&prompt), is_local) {
             sys_prompt.push_str("\n\n");
             sys_prompt.push_str(&skill_sec);
@@ -1440,6 +1461,12 @@ fn run_standalone_exec(
             let _ = cancel_tx.send(true);
         });
 
+        let turn_hooks = gestu_tools::hooks::WorkspaceTurnHooks::new(
+            workspace.clone(),
+            data_dir.clone(),
+            !matches!(preset, SafetyPreset::Safe),
+            settings.total_privacy_mode(),
+        );
         let turn = engine
             .run_turn_with_options(
                 TurnParams {
@@ -1454,6 +1481,7 @@ fn run_standalone_exec(
                 Some(&cancel_rx),
                 TurnOptions {
                     dry_run: Some(dry_run),
+                    hooks: Some(&turn_hooks),
                     ..Default::default()
                 },
             )

@@ -18,7 +18,7 @@ pub use daily_focus::{
     DailyFocusError, DailyFocusItem, DailyFocusStore, MAX_DAILY_FOCUS_TEXT_LEN,
     MAX_UNFINISHED_DAILY_FOCUS,
 };
-pub use db::{ConversationStore, DbError};
+pub use db::{ConversationStore, DbError, MemoryFtsHit, MemoryFtsRow, sanitize_fts5_query};
 pub use email::{
     EmailAccountConfig, EmailAccountStore, EmailAccountSummary, EmailProviderPreset,
     detect_email_provider,
@@ -27,8 +27,9 @@ pub use import_export::{ImportSection, export_to_json, import_from_json};
 pub use ledgers::{HeartbeatStore, RunLedgerStore, TrustLedgerStore};
 pub use memory::{
     DailyMemoryEntry, DailyMemoryLogStore, MAX_DAILY_LOG_ENTRIES, MAX_DAILY_LOG_ENTRY_CHARS,
-    MAX_MEMORY_ENTRIES, MemoryConsentClassifier, MemoryConsentQueueStore, MemoryStore,
-    MemoryWriteDecision, MemoryWriteRequest, MemoryWriteTool, QueuedMemoryProposal, UserTextOrigin,
+    MAX_EVICTED_MEMORY_ARCHIVE, MAX_MEMORY_ENTRIES, MemoryConsentClassifier,
+    MemoryConsentQueueStore, MemoryStore, MemoryWriteDecision, MemoryWriteRequest,
+    MemoryWriteTool, QueuedMemoryProposal, RankedMemoryHit, RankedMemorySearch, UserTextOrigin,
     UserTurnContext, fold_for_match,
 };
 pub use models::*;

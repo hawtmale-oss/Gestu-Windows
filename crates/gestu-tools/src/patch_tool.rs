@@ -21,7 +21,27 @@ use crate::gates::DestructiveActionType;
 use crate::harness::{FileObservationTracker, PatchOperation, apply_patch_to_dir, parse_patch};
 use crate::registry::{Tool, ToolContext, ToolEffect};
 
-pub struct PatchTool;
+pub struct PatchTool {
+    observations: Option<Arc<FileObservationTracker>>,
+}
+
+impl Default for PatchTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PatchTool {
+    pub fn new() -> Self {
+        Self { observations: None }
+    }
+
+    pub fn with_observations(observations: Arc<FileObservationTracker>) -> Self {
+        Self {
+            observations: Some(observations),
+        }
+    }
+}
 
 impl Tool for PatchTool {
     fn id(&self) -> &'static str {
@@ -117,32 +137,55 @@ impl Tool for PatchTool {
                 return Value::String("User declined apply_patch.".into());
             }
 
-            // Tracker limitation: the tool is stateless, so a FRESH
-            // FileObservationTracker is created per invocation. Observations
-            // are seeded from the current on-disk contents of Update/Delete
-            // targets so the engine's read-before-edit SHA-256 guard passes
-            // for this call; the guard therefore only catches drift *within*
-            // the patch (e.g. an Add followed by an Update of the same file),
-            // NOT changes made between separate tool calls. Cross-call
-            // stale-file protection arrives with per-dispatch sessions (S2).
-            let tracker = FileObservationTracker::new();
-            for op in &ops {
-                let rel = match op {
-                    PatchOperation::Add { .. } => continue,
-                    PatchOperation::Update { path, .. } => Some(path),
-                    PatchOperation::Delete { path, .. } => Some(path),
-                };
-                if let Some(rel) = rel {
-                    let candidate = ctx.workspace_dir.join(rel);
-                    if candidate.is_file() {
-                        let _ = tracker.observe_file(&candidate);
+            // Cross-call staleness protection: if this registry shares a `FileObservationTracker`,
+            // verify every Update/Delete target that was previously read has NOT changed on disk.
+            // Targets never read yet are seeded locally so standalone callers keep working.
+            let local_tracker;
+            let tracker: &FileObservationTracker = match &self.observations {
+                Some(shared) => {
+                    for op in &ops {
+                        let rel = match op {
+                            PatchOperation::Add { .. } => continue,
+                            PatchOperation::Update { path, .. } => Some(path),
+                            PatchOperation::Delete { path, .. } => Some(path),
+                        };
+                        if let Some(rel) = rel {
+                            let candidate = ctx.workspace_dir.join(rel);
+                            if candidate.is_file() {
+                                if shared.is_observed(&candidate) {
+                                    if let Err(stale_err) = shared.verify_unchanged(&candidate) {
+                                        return Value::String(format!("Error: {stale_err}"));
+                                    }
+                                } else {
+                                    let _ = shared.observe_file(&candidate);
+                                }
+                            }
+                        }
                     }
+                    shared.as_ref()
                 }
-            }
+                None => {
+                    local_tracker = FileObservationTracker::new();
+                    for op in &ops {
+                        let rel = match op {
+                            PatchOperation::Add { .. } => continue,
+                            PatchOperation::Update { path, .. } => Some(path),
+                            PatchOperation::Delete { path, .. } => Some(path),
+                        };
+                        if let Some(rel) = rel {
+                            let candidate = ctx.workspace_dir.join(rel);
+                            if candidate.is_file() {
+                                let _ = local_tracker.observe_file(&candidate);
+                            }
+                        }
+                    }
+                    &local_tracker
+                }
+            };
 
             // Root is the workspace; containment/symlink checks are enforced
             // by the engine (`resolve_contained_path`), never widened here.
-            match apply_patch_to_dir(&ctx.workspace_dir, patch, Some(&tracker)) {
+            match apply_patch_to_dir(&ctx.workspace_dir, patch, Some(tracker)) {
                 Ok(summary) => {
                     let mut out = format!(
                         "Applied patch: {} added, {} updated, {} moved, {} deleted.",
@@ -186,7 +229,7 @@ fn bump_detail(details: &mut Vec<(String, String)>, label: &str, path: &str) {
 }
 
 pub fn patch_tools() -> Vec<Arc<dyn Tool>> {
-    vec![Arc::new(PatchTool)]
+    vec![Arc::new(PatchTool::new())]
 }
 
 #[cfg(test)]
@@ -255,7 +298,7 @@ mod tests {
         let ctx = test_context(test_settings(), tmp.clone());
         let patch = "*** Begin Patch\n*** Add File: sub/new.txt\n+alpha\n+beta\n*** End Patch";
 
-        let out = PatchTool.execute(json!({ "patch": patch }), &ctx).await;
+        let out = PatchTool::new().execute(json!({ "patch": patch }), &ctx).await;
         let text = as_text(&out);
         assert!(!text.starts_with("Error:"), "unexpected error: {text}");
         assert!(
@@ -280,7 +323,7 @@ mod tests {
         let ctx = test_context(test_settings(), tmp.clone());
         let patch = "*** Begin Patch\n*** Update File: hello.txt\n@@\n line1\n-line2\n+LINE_TWO\n line3\n*** End Patch";
 
-        let out = PatchTool.execute(json!({ "patch": patch }), &ctx).await;
+        let out = PatchTool::new().execute(json!({ "patch": patch }), &ctx).await;
         let text = as_text(&out);
         assert!(!text.starts_with("Error:"), "unexpected error: {text}");
         assert!(
@@ -304,7 +347,7 @@ mod tests {
         let ctx = test_context(test_settings(), tmp.clone());
         let patch = "*** Begin Patch\n*** Add File: ../evil.txt\n+bad\n*** End Patch";
 
-        let out = PatchTool.execute(json!({ "patch": patch }), &ctx).await;
+        let out = PatchTool::new().execute(json!({ "patch": patch }), &ctx).await;
         let text = as_text(&out);
         assert!(text.starts_with("Error:"), "escape must error: {text}");
         assert!(
@@ -323,7 +366,7 @@ mod tests {
         // whole patch before applying any operation, so nothing is written.
         let patch = "*** Begin Patch\n*** Add File: should_not_exist.txt\n+nope\n";
 
-        let out = PatchTool.execute(json!({ "patch": patch }), &ctx).await;
+        let out = PatchTool::new().execute(json!({ "patch": patch }), &ctx).await;
         let text = as_text(&out);
         assert!(
             text.starts_with("Error:"),
@@ -347,7 +390,7 @@ mod tests {
             *** Add File: added.txt\n+kept\n\
             *** Update File: target.txt\n@@\n not-there\n*** End Patch";
 
-        let out = PatchTool.execute(json!({ "patch": patch }), &ctx).await;
+        let out = PatchTool::new().execute(json!({ "patch": patch }), &ctx).await;
         let text = as_text(&out);
         assert!(
             text.starts_with("Error:"),
@@ -371,9 +414,9 @@ mod tests {
 
         // Parity with fs_write/fs_edit at the policy layer: both tools are
         // ToolEffect::World, so unattended runs deny both identically.
-        assert_eq!(PatchTool.effect(), ToolEffect::World);
+        assert_eq!(PatchTool::new().effect(), ToolEffect::World);
         assert!(
-            !ToolPolicy::evaluate_builtin("apply_patch", PatchTool.effect(), &settings, true)
+            !ToolPolicy::evaluate_builtin("apply_patch", PatchTool::new().effect(), &settings, true)
                 .is_allowed(),
             "apply_patch must be denied unattended, like fs_write"
         );
@@ -394,7 +437,7 @@ mod tests {
         let ctx = test_context_gated(settings, tmp.clone(), Some(Arc::new(gates)));
         let patch = "*** Begin Patch\n*** Add File: gated.txt\n+nope\n*** End Patch";
 
-        let out = PatchTool.execute(json!({ "patch": patch }), &ctx).await;
+        let out = PatchTool::new().execute(json!({ "patch": patch }), &ctx).await;
         let text = as_text(&out);
         assert!(
             text.contains("User declined apply_patch."),

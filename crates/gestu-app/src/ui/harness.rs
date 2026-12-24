@@ -189,16 +189,24 @@ pub fn follow_target(modified: &[PathBuf], last: Option<&Path>) -> Option<PathBu
 
 impl HarnessWorkspaceState {
     pub fn new(workspace_root: PathBuf, runtime: tokio::runtime::Handle) -> Arc<Self> {
+        let state = Self::new_deferred(workspace_root, runtime);
+        state.reload_workspace_metadata();
+        state
+    }
+
+    /// Creates workspace state without synchronous disk scans on the calling thread;
+    /// callers should schedule [`Self::reload_workspace_metadata_async`] on startup.
+    pub fn new_deferred(workspace_root: PathBuf, runtime: tokio::runtime::Handle) -> Arc<Self> {
         let initial_dir = if workspace_root.is_dir() {
             workspace_root
         } else {
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
         };
-        let state = Arc::new(Self {
+        Arc::new(Self {
             files: Default::default(),
             workspace_root: RwLock::new(initial_dir.clone()),
             current_browse_dir: RwLock::new(initial_dir),
-            active_tab: RwLock::new(HarnessTab::Agent),
+            active_tab: RwLock::new(HarnessTab::Files),
             sandbox_mode: RwLock::new(HarnessSandboxMode::ReadOnly),
             plan_mode: RwLock::new(false),
             follow_enabled: RwLock::new(false),
@@ -243,14 +251,25 @@ impl HarnessWorkspaceState {
             on_interrupt: RwLock::new(None),
             on_refresh: RwLock::new(None),
             on_sandbox_mode_change: RwLock::new(None),
-        });
-        state.reload_workspace_metadata();
-        state
+        })
     }
 
+    #[allow(dead_code)]
     pub fn set_skills_context(&self, settings: AppSettings, data_dir: PathBuf) {
         *write_recover(&self.skills_context) = Some((settings, data_dir));
         self.reload_skills();
+    }
+
+    pub fn set_skills_context_deferred(&self, settings: AppSettings, data_dir: PathBuf) {
+        *write_recover(&self.skills_context) = Some((settings, data_dir));
+    }
+
+    pub fn reload_workspace_metadata_async(self: &Arc<Self>) {
+        let state = Arc::clone(self);
+        self.runtime.spawn_blocking(move || {
+            state.reload_workspace_metadata();
+            state.trigger_refresh();
+        });
     }
 
     pub fn set_attach_child_pid(&self, attach: Option<AttachToJobFn>) {
@@ -444,12 +463,26 @@ impl HarnessWorkspaceState {
     }
 
     pub fn set_sandbox_mode(&self, mode: HarnessSandboxMode) {
+        let changed = {
+            let mut slot = write_recover(&self.sandbox_mode);
+            let changed = *slot != mode;
+            *slot = mode;
+            changed
+        };
+        self.trigger_refresh();
+        if changed {
+            let cb = read_recover(&self.on_sandbox_mode_change).clone();
+            if let Some(cb) = cb {
+                cb(mode);
+            }
+        }
+    }
+
+    /// Updates the harness sandbox mode without invoking `on_sandbox_mode_change`
+    /// (used when syncing from global Full Access / Turbo toggles to avoid callback loops).
+    pub fn set_sandbox_mode_silent(&self, mode: HarnessSandboxMode) {
         *write_recover(&self.sandbox_mode) = mode;
         self.trigger_refresh();
-        let cb = read_recover(&self.on_sandbox_mode_change).clone();
-        if let Some(cb) = cb {
-            cb(mode);
-        }
     }
 
     pub fn set_sandbox_mode_change_callback(
@@ -832,6 +865,7 @@ impl HarnessWorkspaceState {
 
     /// Loads an existing conversation's messages into the Harness transcript (used when opening
     /// a Projects dispatch job directly in Harness).
+    #[allow(dead_code)]
     pub fn load_conversation_messages(&self, msgs: &[gestu_storage::models::ChatMessage]) {
         let mut t = write_recover(&self.transcript);
         t.clear();
@@ -1667,13 +1701,21 @@ fn render_top_bar(
                             .children(HarnessSandboxMode::ALL.iter().copied().map(|mode| {
                                 let active = mode == sandbox;
                                 let is_desktop = mode.is_desktop_control();
+                                let is_full = mode == HarnessSandboxMode::FullAccess;
+                                let chip_icon = if is_desktop {
+                                    Some(IconName::Monitor)
+                                } else if is_full {
+                                    Some(IconName::Zap)
+                                } else {
+                                    None
+                                };
                                 let st_m = state.clone();
                                 embossed_chip(
                                     SharedString::from(format!("harness-sb-{mode:?}")),
                                     mode.label(),
-                                    is_desktop.then_some(IconName::Monitor),
+                                    chip_icon,
                                     active,
-                                    active && is_desktop,
+                                    active && (is_desktop || is_full),
                                     palette,
                                 )
                                 .flex_shrink_0()

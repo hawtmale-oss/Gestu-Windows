@@ -168,11 +168,21 @@ where
         )
     };
 
-    let http_req = client
+    let mut http_req = client
         .post(&url)
         .header("x-api-key", key)
-        .header("anthropic-version", "2023-06-01")
-        .json(&body);
+        .header("anthropic-version", "2023-06-01");
+    let mut beta_flags: Vec<&'static str> = Vec::new();
+    if budget.is_some() && !req.tools.is_empty() {
+        beta_flags.push("interleaved-thinking-2025-05-14");
+    }
+    if is_claude_1m_beta_model(model_id) {
+        beta_flags.push("context-1m-2025-08-07");
+    }
+    if !beta_flags.is_empty() {
+        http_req = http_req.header("anthropic-beta", beta_flags.join(","));
+    }
+    let http_req = http_req.json(&body);
 
     let first_byte_timeout = crate::adapters::effective_first_byte_timeout(
         req.service.is_on_device,
@@ -298,17 +308,38 @@ impl AnthropicThinkingState {
     }
 }
 
-/// Adds an ephemeral prompt-cache breakpoint to the final turn in multi-turn conversations so
+fn is_claude_1m_beta_model(model_id: &str) -> bool {
+    let m = model_id.trim().to_ascii_lowercase();
+    let base = m.rsplit('/').next().unwrap_or(&m);
+    base.starts_with("claude-sonnet-4")
+        || base.starts_with("claude-opus-4-6")
+        || base.starts_with("claude-opus-4.6")
+        || base.starts_with("claude-opus-4-7")
+        || base.starts_with("claude-opus-4.7")
+        || base.starts_with("claude-sonnet-5")
+        || base.starts_with("claude-opus-5")
+        || base.starts_with("claude-fable")
+}
+
 /// Splits the system prompt into a cached invariant prefix block and an optional uncached volatile
-/// tail block (pinned notes, loaded tools, memory updates, previous UI issues) so routine mid-chat
-/// mutations never invalidate Anthropic's ephemeral prompt cache on the large static prefix.
+/// tail block (heartbeat additions, memories, loaded tools, UI issues, pinned notes, workspace
+/// instructions, skills) so routine mid-chat mutations never invalidate Anthropic's ephemeral prompt
+/// cache on the large static prefix.
 fn split_anthropic_system_blocks(sys: &str) -> Value {
     const VOLATILE_MARKERS: &[&str] = &[
-        "\n## Pinned Notes",
+        "\n## Heartbeat Additions",
+        "\n## User Preferences",
+        "\n## Your Memories",
+        "\n## Learnings",
+        "\n## Known Issues & Resolutions",
+        "\n## Additional Stored Memories",
         "\n## Loaded Tools",
-        "\n## Memory",
-        "\n## Remembered",
-        "\n## Previous UI",
+        "\n## UI Issues In Your Last Layout",
+        "\n## Live Widget Report",
+        "\n## Pinned Notes",
+        "\n## Active Voice Conversation",
+        "\n## Workspace Instructions",
+        "\n## Available Skills",
     ];
     let split_at = VOLATILE_MARKERS.iter().filter_map(|m| sys.find(m)).min();
     if let Some(idx) = split_at
@@ -356,12 +387,14 @@ fn apply_anthropic_history_cache_breakpoint(messages: &mut [AnthropicMessage]) {
             }]);
         }
         Value::Array(blocks) => {
-            if let Some(Value::Object(obj)) = blocks.last_mut()
-                && !matches!(
-                    obj.get("type").and_then(|v| v.as_str()),
-                    Some("thinking" | "redacted_thinking")
-                )
-            {
+            if let Some(Value::Object(obj)) = blocks.iter_mut().rev().find(|b| {
+                b.as_object().is_some_and(|o| {
+                    !matches!(
+                        o.get("type").and_then(|v| v.as_str()),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                })
+            }) {
                 obj.insert("cache_control".into(), json!({ "type": "ephemeral" }));
             }
         }

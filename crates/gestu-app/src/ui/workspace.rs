@@ -169,26 +169,12 @@ impl Workspace {
                 .text_color(argb_to_hsla(p.on_surface_variant))
                 .child(title),
         );
-        for (id, name, glyph, target) in [
-            (
-                "chat-workspace-agent",
-                "Agent",
-                IconName::Bot,
-                HarnessTab::Agent,
-            ),
-            (
-                "chat-workspace-terminal",
-                "Terminal",
-                IconName::Terminal,
-                HarnessTab::PowerShell,
-            ),
-            (
-                "chat-workspace-files",
-                "Files",
-                IconName::FileText,
-                HarnessTab::Files,
-            ),
-        ] {
+        for (id, name, glyph, target) in [(
+            "chat-workspace-files",
+            "Files",
+            IconName::FileText,
+            HarnessTab::Files,
+        )] {
             let c = ctrl.clone();
             let active = route == AppRoute::Harness && tab == target;
             let state = self.clone();

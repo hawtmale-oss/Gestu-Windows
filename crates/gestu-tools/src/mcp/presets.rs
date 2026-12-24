@@ -124,6 +124,7 @@ impl PopularMcpServer {
             args: Vec::new(),
             env: BTreeMap::new(),
             cwd: String::new(),
+            oauth: None,
         }
     }
 }
@@ -175,6 +176,7 @@ pub fn import_claude_desktop_config(
                     args: d.args,
                     env: d.env,
                     cwd: String::new(),
+                    oauth: None,
                 });
             }
         }
