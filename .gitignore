@@ -1,6 +1,7 @@
 /target/
 /dist/
 /.gestu-worktrees/
+/.wrangler/
 **/*.rs.bk
 *.pdb
 Cargo.lock
