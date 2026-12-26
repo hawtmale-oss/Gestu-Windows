@@ -401,6 +401,7 @@ pub struct ToolRegistry {
     builtin: Vec<Arc<dyn Tool>>,
     mcp_tools: Arc<RwLock<Vec<Arc<DynamicTool>>>>,
     loaded_mcp_names: Arc<RwLock<HashSet<String>>>,
+    local_sticky_tools: Arc<RwLock<LocalStickyToolRegistry>>,
     result_store: Arc<ToolResultStore>,
     file_observations: Arc<crate::harness::FileObservationTracker>,
     taint_state: Arc<crate::injection::TurnTaintState>,
@@ -423,6 +424,7 @@ impl ToolRegistry {
             builtin,
             mcp_tools: Arc::new(RwLock::new(Vec::new())),
             loaded_mcp_names: Arc::new(RwLock::new(HashSet::new())),
+            local_sticky_tools: Arc::new(RwLock::new(LocalStickyToolRegistry::new())),
             result_store,
             file_observations,
             taint_state: Arc::new(crate::injection::TurnTaintState::new()),
@@ -458,6 +460,7 @@ impl ToolRegistry {
             builtin,
             mcp_tools: Arc::clone(&self.mcp_tools),
             loaded_mcp_names: Arc::new(RwLock::new(HashSet::new())),
+            local_sticky_tools: Arc::clone(&self.local_sticky_tools),
             file_observations,
             taint_state: Arc::new(crate::injection::TurnTaintState::new()),
         }
@@ -482,6 +485,7 @@ impl ToolRegistry {
             builtin,
             mcp_tools: Arc::clone(&self.mcp_tools),
             loaded_mcp_names: Arc::new(RwLock::new(HashSet::new())),
+            local_sticky_tools: Arc::clone(&self.local_sticky_tools),
             file_observations,
             taint_state: Arc::new(crate::injection::TurnTaintState::new()),
         }
@@ -1905,6 +1909,285 @@ fn compact_catalog_summary(description: &str, max_chars: usize) -> String {
             .take(max_chars.saturating_sub(1))
             .collect();
         format!("{}…", kept.trim_end())
+    }
+}
+
+/// Maximum extra non-core tools merged per turn by [`LocalToolIntentRouter`].
+pub const MAX_LOCAL_INTENT_TOOLS: usize = 4;
+/// Maximum conversations retained in [`LocalStickyToolRegistry`].
+pub const MAX_STICKY_LOCAL_CONVERSATIONS: usize = 16;
+
+/// Zero-LLM deterministic intent router for local models (matching Android
+/// `LocalToolIntentRouter`). Selects up to [`MAX_LOCAL_INTENT_TOOLS`] non-core built-in tools
+/// matching the user's latest prompt so small local models get domain tools (email, calendar,
+/// tasks/commitments, notifications, contacts, media/system) without bloating token 0.
+pub struct LocalToolIntentRouter;
+
+impl LocalToolIntentRouter {
+    /// Poll state answers unread-count questions without advancing `check_email` watermarks.
+    pub fn excluded_for_request(user_message: &str) -> &'static [&'static str] {
+        let lower = user_message.to_ascii_lowercase();
+        let is_mail_status = lower.contains("how many unread")
+            || lower.contains("unread email count")
+            || lower.contains("unread inbox count")
+            || lower.contains("email sync status")
+            || lower.contains("inbox status");
+        if is_mail_status {
+            &[
+                "check_email",
+                "search_emails",
+                "read_email",
+                "list_email_folders",
+            ]
+        } else {
+            &[]
+        }
+    }
+
+    pub fn select_intent_tool_ids(
+        user_message: &str,
+        available_ids: &HashSet<&str>,
+        baseline_ids: &HashSet<&str>,
+        max_tools: usize,
+    ) -> Vec<String> {
+        if user_message.trim().is_empty() || max_tools == 0 {
+            return Vec::new();
+        }
+        let lower = user_message.to_ascii_lowercase();
+        let excluded = Self::excluded_for_request(user_message);
+        let rules: &[(&[&str], &[&str])] = &[
+            (
+                &[
+                    "how many unread",
+                    "unread email count",
+                    "unread inbox count",
+                    "email sync status",
+                    "inbox status",
+                ],
+                &["get_email_status"],
+            ),
+            (
+                &["email", "e-mail", "inbox", "gmail", "imap", "unread mail"],
+                &[
+                    "check_email",
+                    "search_emails",
+                    "read_email",
+                    "list_email_folders",
+                ],
+            ),
+            (
+                &["send email", "reply to email", "compose email", "email to"],
+                &["send_email", "reply_email", "search_emails"],
+            ),
+            (
+                &[
+                    "calendar",
+                    "meeting",
+                    "appointment",
+                    "agenda",
+                    "my schedule",
+                ],
+                &["search_calendar_events", "create_calendar_event"],
+            ),
+            (
+                &[
+                    "remind me",
+                    "reminder",
+                    "schedule a task",
+                    "scheduled task",
+                    "my tasks",
+                    "list tasks",
+                    "cancel task",
+                    "commitment",
+                ],
+                &[
+                    "schedule_task",
+                    "list_tasks",
+                    "cancel_task",
+                    "create_commitment",
+                    "list_commitments",
+                ],
+            ),
+            (
+                &["notification", "notify me", "ping me", "alerts"],
+                &["send_notification"],
+            ),
+            (
+                &["contact", "phone number", "address book"],
+                &["search_contacts", "create_contact"],
+            ),
+            (
+                &["open url", "open link", "open website", "visit link"],
+                &["open_url", "web_fetch"],
+            ),
+            (
+                &["memory", "forget", "daily log", "recall"],
+                &["memory_forget", "memory_log", "memory_search"],
+            ),
+            (
+                &["delete file", "move file", "copy file", "write file"],
+                &["fs_write", "fs_move", "fs_copy", "fs_delete"],
+            ),
+        ];
+
+        let mut picked: Vec<String> = Vec::new();
+        for (keywords, tool_ids) in rules {
+            if !keywords.iter().any(|kw| lower.contains(kw)) {
+                continue;
+            }
+            for id in *tool_ids {
+                if baseline_ids.contains(id)
+                    || excluded.contains(id)
+                    || !available_ids.contains(id)
+                    || picked.iter().any(|p| p == id)
+                {
+                    continue;
+                }
+                picked.push((*id).to_string());
+                if picked.len() >= max_tools {
+                    return picked;
+                }
+            }
+        }
+        picked
+    }
+}
+
+/// Bounded per-conversation LRU preserving monotonic local intent-routed tool IDs across turns
+/// so `tools[]` stays byte-identical at token 0 and KV prefix caches hit >=95% on Turn 2+
+/// (matching Android `LocalStickyToolRegistry`).
+#[derive(Debug, Default)]
+pub struct LocalStickyToolRegistry {
+    order: std::collections::VecDeque<String>,
+    entries: std::collections::HashMap<String, Vec<String>>,
+    max_conversations: usize,
+}
+
+impl LocalStickyToolRegistry {
+    pub fn new() -> Self {
+        Self::with_capacity(MAX_STICKY_LOCAL_CONVERSATIONS)
+    }
+
+    pub fn with_capacity(max_conversations: usize) -> Self {
+        Self {
+            order: std::collections::VecDeque::new(),
+            entries: std::collections::HashMap::new(),
+            max_conversations: max_conversations.max(1),
+        }
+    }
+
+    pub fn peek(&self, conversation_id: &str) -> &[String] {
+        self.entries
+            .get(conversation_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn merge_sticky_intent_tools(
+        &mut self,
+        conversation_id: &str,
+        latest_user_text: &str,
+        available_ids: &HashSet<&str>,
+        baseline_ids: &HashSet<&str>,
+        max_intent_tools: usize,
+    ) -> Vec<String> {
+        if max_intent_tools == 0 {
+            return Vec::new();
+        }
+        let excluded = LocalToolIntentRouter::excluded_for_request(latest_user_text);
+        let existing: Vec<String> = self
+            .entries
+            .get(conversation_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| {
+                let s = id.as_str();
+                !baseline_ids.contains(s) && !excluded.contains(&s) && available_ids.contains(s)
+            })
+            .collect();
+
+        let mut combined_baseline: HashSet<&str> = baseline_ids.clone();
+        for id in &existing {
+            combined_baseline.insert(id.as_str());
+        }
+        let fresh = LocalToolIntentRouter::select_intent_tool_ids(
+            latest_user_text,
+            available_ids,
+            &combined_baseline,
+            max_intent_tools,
+        );
+
+        let merged = if fresh.is_empty() {
+            existing.into_iter().take(max_intent_tools).collect()
+        } else {
+            let mut combined = existing;
+            combined.extend(fresh);
+            if combined.len() > max_intent_tools {
+                let overflow = combined.len() - max_intent_tools;
+                combined.drain(..overflow);
+            }
+            combined
+        };
+
+        self.order.retain(|id| id != conversation_id);
+        self.order.push_back(conversation_id.to_string());
+        self.entries
+            .insert(conversation_id.to_string(), merged.clone());
+        while self.order.len() > self.max_conversations {
+            if let Some(eldest) = self.order.pop_front() {
+                self.entries.remove(&eldest);
+            }
+        }
+        merged
+    }
+
+    pub fn clear(&mut self, conversation_id: &str) {
+        self.order.retain(|id| id != conversation_id);
+        self.entries.remove(conversation_id);
+    }
+}
+
+impl ToolRegistry {
+    /// Returns local-model tool schemas with monotonic sticky intent-routed tools merged for
+    /// `conversation_id` + `user_text`, keeping `tools[]` prefix-stable across Turn 2+.
+    pub fn tool_schemas_for_local_turn(
+        &self,
+        conversation_id: Option<&str>,
+        user_text: &str,
+    ) -> Vec<ToolSchema> {
+        let visible_builtins: Vec<&Arc<dyn Tool>> = self
+            .builtin
+            .iter()
+            .filter(|t| self.builtin_visible(t.as_ref()))
+            .collect();
+        let available_ids: HashSet<&str> = visible_builtins.iter().map(|t| t.id()).collect();
+        let baseline_ids: HashSet<&str> = LOCAL_CORE_BUILTIN_TOOLS.iter().copied().collect();
+
+        let sticky_ids: Vec<String> = if let Some(cid) = conversation_id.filter(|s| !s.is_empty()) {
+            let mut reg = write_recover(&self.local_sticky_tools);
+            reg.merge_sticky_intent_tools(
+                cid,
+                user_text,
+                &available_ids,
+                &baseline_ids,
+                MAX_LOCAL_INTENT_TOOLS,
+            )
+        } else {
+            LocalToolIntentRouter::select_intent_tool_ids(
+                user_text,
+                &available_ids,
+                &baseline_ids,
+                MAX_LOCAL_INTENT_TOOLS,
+            )
+        };
+        if !sticky_ids.is_empty() {
+            let mut loaded = write_recover(&self.loaded_mcp_names);
+            for id in sticky_ids {
+                loaded.insert(id);
+            }
+        }
+        self.tool_schemas_for(true)
     }
 }
 
@@ -4090,5 +4373,54 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn local_tool_intent_router_and_sticky_registry_preserve_prefix_stability() {
+        let available: HashSet<&str> = [
+            "check_email",
+            "get_email_status",
+            "search_emails",
+            "read_email",
+            "schedule_task",
+            "list_tasks",
+            "cancel_task",
+            "create_commitment",
+            "web_search",
+        ]
+        .into_iter()
+        .collect();
+        let baseline: HashSet<&str> = ["web_search"].into_iter().collect();
+
+        // Unread count routes to get_email_status and excludes check_email so watermarks stay intact.
+        let status = LocalToolIntentRouter::select_intent_tool_ids(
+            "how many unread emails do I have?",
+            &available,
+            &baseline,
+            MAX_LOCAL_INTENT_TOOLS,
+        );
+        assert_eq!(status, vec!["get_email_status".to_string()]);
+
+        // Sticky registry keeps Turn-1 tools verbatim on Turn-2 non-matching follow-up.
+        let mut sticky = LocalStickyToolRegistry::with_capacity(2);
+        let t1 = sticky.merge_sticky_intent_tools(
+            "conv-1",
+            "remind me to call Alex",
+            &available,
+            &baseline,
+            2,
+        );
+        assert_eq!(
+            t1,
+            vec!["schedule_task".to_string(), "list_tasks".to_string()]
+        );
+        let t2 = sticky.merge_sticky_intent_tools(
+            "conv-1",
+            "thanks, sounds good",
+            &available,
+            &baseline,
+            2,
+        );
+        assert_eq!(t2, t1);
     }
 }

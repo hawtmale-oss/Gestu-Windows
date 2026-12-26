@@ -644,6 +644,21 @@ pub fn to_openai_message(
     }
 }
 
+/// Whether `service` actually enforces a strict `reasoning_content` echo on Chat Completions
+/// tool follow-ups (matching Android `serviceRequiresReasoningEcho`). Pass-through aggregators
+/// (OpenRouter, Venice, LongCat, MiniMax, OpenCode) accept `reasoning_content` when present
+/// without rejecting trace-less tool turns, so demoting/re-asking them on non-reasoning models
+/// causes unnecessary churn.
+pub fn service_requires_reasoning_echo(service: &ServiceDef, is_paid_managed_route: bool) -> bool {
+    if is_paid_managed_route {
+        return true;
+    }
+    matches!(
+        service.id,
+        "deepseek" | "fireworksai" | "zai" | "zai-coding-plan" | "moonshot"
+    )
+}
+
 pub fn build_openai_messages(
     service: &ServiceDef,
     messages: &[ChatMessage],
@@ -725,6 +740,7 @@ fn build_openai_messages_inner(
     }
     let require_reasoning = !for_responses_api
         && service.reasoning_request_mode == ReasoningRequestMode::ReasoningContent
+        && service_requires_reasoning_echo(service, false)
         && tools_declared
         && thinking != ThinkingDepth::Off;
     out.extend(sanitize_tool_messages(&converted, require_reasoning));

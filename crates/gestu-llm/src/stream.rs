@@ -290,6 +290,25 @@ impl LlmError {
         )
     }
 
+    /// Whether a stream failure before any visible output should fail fast instead of falling back
+    /// to a non-streaming whole-body request on the same provider (matching Android
+    /// `isNonFallbackStreamFailure`). Only HTTP 400 errors that explicitly mention streaming allow
+    /// one non-streaming fallback; deterministic auth, quota, privacy, and non-stream 400 errors
+    /// fail fast.
+    pub fn is_non_fallback_stream_failure(&self) -> bool {
+        match self {
+            Self::BadRequest { message, .. } => {
+                !message.to_ascii_lowercase().contains("stream")
+            }
+            Self::InvalidApiKey(_)
+            | Self::QuotaExceeded { .. }
+            | Self::TotalPrivacyBlocked(_)
+            | Self::MemoryPressure(_)
+            | Self::Cancelled => true,
+            _ => false,
+        }
+    }
+
     pub fn rejected_previous_response_id(&self) -> bool {
         let Self::BadRequest { message, .. } = self else {
             return false;
