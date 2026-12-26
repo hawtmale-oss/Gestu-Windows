@@ -109,7 +109,12 @@ fn resolve_responses_effort(
     {
         return Some(pinned.to_string());
     }
-    if thinking == ThinkingDepth::Default && scale == ReasoningEffortScale::MetaMuseSpark13 {
+    if thinking == ThinkingDepth::Default
+        && matches!(
+            scale,
+            ReasoningEffortScale::MetaMuseSpark13 | ReasoningEffortScale::MetaMuseGlimmer15
+        )
+    {
         return Some(scale.medium().to_string());
     }
     if thinking == ThinkingDepth::Off

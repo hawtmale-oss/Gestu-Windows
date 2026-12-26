@@ -3848,25 +3848,28 @@ pub fn local_thinking_budget(thinking: ThinkingDepth) -> Option<u32> {
 
 /// Writes the thinking controls for one local request into `body`.
 ///
-/// Sends BOTH `reasoning_budget` (`0` for off, `-1` for unlimited, `N` for cap) AND
-/// `thinking_budget_tokens` alongside `chat_template_kwargs.enable_thinking` so all
-/// `llama-server` versions honor thinking budgets.
+/// Sends `reasoning_budget`, `reasoning_budget_tokens`, AND `thinking_budget_tokens` (`0` for off,
+/// `-1` for unlimited, `N` for cap) alongside `chat_template_kwargs.enable_thinking` so all
+/// `llama-server` and Basalt builds honor thinking budgets consistently across platforms.
 pub(crate) fn apply_local_thinking(body: &mut Value, thinking: ThinkingDepth) {
     match thinking {
         ThinkingDepth::Default => {}
         ThinkingDepth::Off => {
             body["chat_template_kwargs"] = json!({ "enable_thinking": false });
             body["reasoning_budget"] = json!(0);
+            body["reasoning_budget_tokens"] = json!(0);
             body["thinking_budget_tokens"] = json!(0);
         }
         ThinkingDepth::Max => {
             body["chat_template_kwargs"] = json!({ "enable_thinking": true });
             body["reasoning_budget"] = json!(-1);
+            body["reasoning_budget_tokens"] = json!(-1);
         }
         _ => {
             body["chat_template_kwargs"] = json!({ "enable_thinking": true });
             if let Some(budget) = local_thinking_budget(thinking) {
                 body["reasoning_budget"] = Value::Number(budget.into());
+                body["reasoning_budget_tokens"] = Value::Number(budget.into());
                 body["thinking_budget_tokens"] = Value::Number(budget.into());
             }
         }

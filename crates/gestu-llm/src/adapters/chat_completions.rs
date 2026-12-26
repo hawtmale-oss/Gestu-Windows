@@ -193,10 +193,12 @@ fn build_chat_completions_body(req: &StreamRequest<'_>, model_id: &str) -> Value
         body["tools"] = Value::Array(tools_json);
     }
 
-    // Prevent Meta Muse (including OpenRouter `meta/muse-*` and direct `meta`) from defaulting
-    // to 11.58s TTFT `max` effort when the user leaves thinking at Default.
-    let pin_meta_default_medium =
-        !is_managed && (req.service.id == "meta" || scale == ReasoningEffortScale::MetaMuseSpark13);
+    // Prevent Meta Muse (including OpenRouter `meta/muse-*`, direct `meta`, and Glimmer 1.5)
+    // from defaulting to 11.58s TTFT `max`/`xhigh` effort when the user leaves thinking at Default.
+    let pin_meta_default_medium = !is_managed
+        && (req.service.id == "meta"
+            || scale == ReasoningEffortScale::MetaMuseSpark13
+            || scale == ReasoningEffortScale::MetaMuseGlimmer15);
     let effort = if raw_effort == "minimal" {
         scale.minimal()
     } else if raw_effort == "xhigh" {

@@ -7,8 +7,15 @@ use thiserror::Error;
 
 use crate::local_llama::LocalGenerationTimings;
 
-pub const PRO_MONTHLY_INCLUDED_TOKENS: i64 = 15_000_000;
-pub const FREE_MONTHLY_OUTPUT_TOKENS: i64 = 200_000;
+pub const FREE_MONTHLY_OUTPUT_TOKENS: i64 = 1_500_000;
+pub const FREE_MONTHLY_INPUT_TOKENS: i64 = 15_000_000;
+pub const FREE_THINKING_INPUT_CAP_TOKENS: i64 = 1_500_000;
+pub const FREE_THINKING_OUTPUT_CAP_TOKENS: i64 = 500_000;
+pub const LITE_MONTHLY_OUTPUT_TOKENS: i64 = 750_000;
+pub const LITE_MONTHLY_INPUT_TOKENS: i64 = 50_000_000;
+pub const PRO_MONTHLY_OUTPUT_TOKENS: i64 = 1_500_000;
+pub const PRO_MONTHLY_INPUT_TOKENS: i64 = 100_000_000;
+pub const PRO_MONTHLY_INCLUDED_TOKENS: i64 = PRO_MONTHLY_OUTPUT_TOKENS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ThinkingDepth {

@@ -109,6 +109,50 @@ pub fn is_survey_eligible(settings: &AppSettings, now_ms: i64) -> bool {
     )
 }
 
+const SURVEY_MAX_ANSWER_CHARS: usize = 600;
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    value.trim().chars().take(max_chars).collect()
+}
+
+fn format_multi_answer(selected: &[String], note: &str) -> String {
+    let mut parts: Vec<String> = selected
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let trimmed_note = note.trim();
+    if !trimmed_note.is_empty() {
+        parts.push(trimmed_note.to_string());
+    }
+    truncate_chars(&parts.join(", "), SURVEY_MAX_ANSWER_CHARS)
+}
+
+fn format_single_answer(selected: Option<&str>, note: &str) -> String {
+    let primary = selected.map(str::trim).unwrap_or("");
+    let trimmed_note = note.trim();
+    let combined = match (primary.is_empty(), trimmed_note.is_empty()) {
+        (false, false) => format!("{primary} — {trimmed_note}"),
+        (false, true) => primary.to_string(),
+        (true, false) => trimmed_note.to_string(),
+        (true, true) => String::new(),
+    };
+    truncate_chars(&combined, SURVEY_MAX_ANSWER_CHARS)
+}
+
+fn format_discovery_and_wish(source: Option<&str>, missing_feature: &str) -> String {
+    let src = source.map(str::trim).unwrap_or("");
+    let wish = missing_feature.trim();
+    let combined = match (src.is_empty(), wish.is_empty()) {
+        (false, false) => format!("Found via: {src} | Missing: {wish}"),
+        (false, true) => format!("Found via: {src}"),
+        (true, false) => format!("Missing: {wish}"),
+        (true, true) => String::new(),
+    };
+    truncate_chars(&combined, SURVEY_MAX_ANSWER_CHARS)
+}
+
 fn insert_non_empty(map: &mut serde_json::Map<String, serde_json::Value>, key: &str, value: &str) {
     let trimmed = value.trim();
     if !trimmed.is_empty() {
@@ -120,6 +164,9 @@ fn insert_non_empty(map: &mut serde_json::Map<String, serde_json::Value>, key: &
 }
 
 /// Builds the JSON payload for `POST https://entitlements.gestu.ca/survey/submit`.
+///
+/// Emits the canonical camelCase string fields (`devices`, `currentTools`, `topUseCase`,
+/// `biggestHesitation`, `discoveryAndWish`) required by `entitlement-service/src/routes/survey.ts`.
 pub fn survey_submit_body(answers: &MarketSurveyAnswers) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     map.insert(
@@ -137,42 +184,36 @@ pub fn survey_submit_body(answers: &MarketSurveyAnswers) -> serde_json::Value {
 
     map.insert(
         "devices".to_string(),
-        serde_json::Value::Array(
-            answers
-                .devices
-                .iter()
-                .map(|s| serde_json::Value::String(s.clone()))
-                .collect(),
-        ),
+        serde_json::Value::String(format_multi_answer(&answers.devices, &answers.devices_note)),
     );
-    insert_non_empty(&mut map, "devices_note", &answers.devices_note);
-
     map.insert(
-        "ai_tools".to_string(),
-        serde_json::Value::Array(
-            answers
-                .ai_tools
-                .iter()
-                .map(|s| serde_json::Value::String(s.clone()))
-                .collect(),
-        ),
+        "currentTools".to_string(),
+        serde_json::Value::String(format_multi_answer(
+            &answers.ai_tools,
+            &answers.ai_tools_note,
+        )),
     );
-    insert_non_empty(&mut map, "ai_tools_note", &answers.ai_tools_note);
-
-    if let Some(job) = answers.primary_job.as_deref() {
-        insert_non_empty(&mut map, "primary_job", job);
-    }
-    insert_non_empty(&mut map, "primary_job_note", &answers.primary_job_note);
-
-    if let Some(hesitation) = answers.hesitation.as_deref() {
-        insert_non_empty(&mut map, "hesitation", hesitation);
-    }
-    insert_non_empty(&mut map, "hesitation_note", &answers.hesitation_note);
-
-    if let Some(source) = answers.source.as_deref() {
-        insert_non_empty(&mut map, "source", source);
-    }
-    insert_non_empty(&mut map, "missing_feature", &answers.missing_feature);
+    map.insert(
+        "topUseCase".to_string(),
+        serde_json::Value::String(format_single_answer(
+            answers.primary_job.as_deref(),
+            &answers.primary_job_note,
+        )),
+    );
+    map.insert(
+        "biggestHesitation".to_string(),
+        serde_json::Value::String(format_single_answer(
+            answers.hesitation.as_deref(),
+            &answers.hesitation_note,
+        )),
+    );
+    map.insert(
+        "discoveryAndWish".to_string(),
+        serde_json::Value::String(format_discovery_and_wish(
+            answers.source.as_deref(),
+            &answers.missing_feature,
+        )),
+    );
     insert_non_empty(&mut map, "email", &answers.email);
 
     serde_json::Value::Object(map)
@@ -418,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn payload_includes_windows_direct_metadata_and_omits_blank_optionals() {
+    fn payload_includes_windows_direct_metadata_and_matches_entitlement_survey_contract() {
         let answers = MarketSurveyAnswers {
             devices: vec!["Windows".into(), "Android".into()],
             devices_note: "  ".into(),
@@ -436,15 +477,45 @@ mod tests {
         let body = survey_submit_body(&answers);
         assert_eq!(body["channel"], "windows_direct");
         assert_eq!(body["issue_stripe_coupon"], true);
-        assert_eq!(body["page"], "windows-3.3.0");
-        assert_eq!(body["devices"], serde_json::json!(["Windows", "Android"]));
-        assert!(body.get("devices_note").is_none());
-        assert_eq!(body["ai_tools_note"], "Ollama + OpenRouter");
-        assert_eq!(body["primary_job"], "Private / offline AI");
-        assert_eq!(body["hesitation"], "Want to test on my device first");
-        assert_eq!(body["source"], "Reddit");
-        assert_eq!(body["missing_feature"], "Faster voice wake word");
+        assert_eq!(body["page"], SURVEY_PAGE);
+        assert_eq!(body["devices"], "Windows, Android");
+        assert_eq!(body["currentTools"], "Local / BYOK API, Ollama + OpenRouter");
+        assert_eq!(body["topUseCase"], "Private / offline AI");
+        assert_eq!(body["biggestHesitation"], "Want to test on my device first");
+        assert_eq!(
+            body["discoveryAndWish"],
+            "Found via: Reddit | Missing: Faster voice wake word"
+        );
         assert_eq!(body["email"], "user@example.com");
+
+        // Validate against the checked-in cross-platform parity contract.
+        let contract: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../parity-contract.json"
+        )))
+        .expect("parity-contract.json parses");
+        let max_len = contract["market_survey"]["max_answer_chars"]
+            .as_u64()
+            .expect("max_answer_chars") as usize;
+        for field in contract["market_survey"]["required_string_fields"]
+            .as_array()
+            .expect("required_string_fields")
+        {
+            let key = field.as_str().expect("field string");
+            let val = body
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("missing required survey string field {key}"));
+            assert!(val.chars().count() >= 2, "{key} too short");
+            assert!(val.chars().count() <= max_len, "{key} exceeds max length");
+        }
+        assert!(
+            contract["market_survey"]["allowed_channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c.as_str() == Some(SURVEY_CHANNEL))
+        );
     }
 
     #[test]

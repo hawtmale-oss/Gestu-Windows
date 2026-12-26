@@ -58,7 +58,40 @@ pub fn price_for(service_id: &str, model_id: &str) -> Option<ModelPrice> {
         });
     }
 
-    // DeepSeek families
+    // DeepSeek families (2026 V4.1 Flash / V4 Pro + legacy V3/R1)
+    if m.contains("deepseek-v4-pro")
+        || m.contains("deepseek-v4.1-pro")
+        || m.contains("deepseek-v4p1-pro")
+    {
+        return Some(ModelPrice {
+            input_per_million: 0.66,
+            cached_input_per_million: 0.022,
+            output_per_million: 1.98,
+        });
+    }
+    if m.contains("deepseek-flash")
+        || m.contains("deepseek-v4.1-flash")
+        || m.contains("deepseek-v4-1-flash")
+        || m.contains("deepseek-v4p1-flash")
+        || m.contains("deepseek-v4-flash")
+        || m.starts_with("gestu-pro-flash")
+        || m.starts_with("gestu-lite-flash")
+        || m.starts_with("gestu-free-flash")
+    {
+        return Some(if p.contains("azure") {
+            ModelPrice {
+                input_per_million: 0.30,
+                cached_input_per_million: 0.006,
+                output_per_million: 1.20,
+            }
+        } else {
+            ModelPrice {
+                input_per_million: 0.15,
+                cached_input_per_million: 0.003,
+                output_per_million: 0.60,
+            }
+        });
+    }
     if m.contains("deepseek-reasoner") || m.contains("deepseek-r1") {
         return Some(ModelPrice {
             input_per_million: 0.55,
@@ -71,6 +104,29 @@ pub fn price_for(service_id: &str, model_id: &str) -> Option<ModelPrice> {
             input_per_million: 0.27,
             cached_input_per_million: 0.07,
             output_per_million: 1.10,
+        });
+    }
+
+    // MiniMax families (M4 / M2.7 / M2.5)
+    if m.contains("minimax-m4") {
+        return Some(ModelPrice {
+            input_per_million: 0.80,
+            cached_input_per_million: 0.05,
+            output_per_million: 3.10,
+        });
+    }
+    if m.contains("minimax-m2.7") || m.contains("minimax-m2-7") {
+        return Some(ModelPrice {
+            input_per_million: 0.30,
+            cached_input_per_million: 0.06,
+            output_per_million: 1.20,
+        });
+    }
+    if m.contains("minimax-m2.5") || m.contains("minimax-m2-5") {
+        return Some(ModelPrice {
+            input_per_million: 0.15,
+            cached_input_per_million: 0.03,
+            output_per_million: 1.20,
         });
     }
 
@@ -170,13 +226,8 @@ pub fn price_for(service_id: &str, model_id: &str) -> Option<ModelPrice> {
         });
     }
 
-    // Z.ai / GLM / Gestu Managed aliases
-    if m.contains("glm-")
-        || m.starts_with("gestu-free")
-        || m.starts_with("gestu-lite")
-        || m.starts_with("gestu-pro")
-        || p == "zai"
-    {
+    // Z.ai / GLM families
+    if m.contains("glm-") || p == "zai" {
         return Some(ModelPrice {
             input_per_million: 0.50,
             cached_input_per_million: 0.10,
@@ -185,6 +236,21 @@ pub fn price_for(service_id: &str, model_id: &str) -> Option<ModelPrice> {
     }
 
     None
+}
+
+/// Ratio of uncached input price to cached input price (`input / cached_input`).
+///
+/// Higher values (e.g. `50.0` on DeepSeek V4.1 Flash, `35.0` on Muse Ember 1.1, `16.0` on
+/// MiniMax M4) mean prefix cache breaks are disproportionately expensive and compaction should
+/// avoid premature cache invalidation. Returns `1.0` when unknown, free/local, or uncached.
+pub fn cache_discount_ratio(service_id: &str, model_id: &str) -> f64 {
+    let Some(price) = price_for(service_id, model_id) else {
+        return 1.0;
+    };
+    if price.input_per_million <= 0.0 || price.cached_input_per_million <= 0.0 {
+        return 1.0;
+    }
+    (price.input_per_million / price.cached_input_per_million).max(1.0)
 }
 
 /// Estimates the USD cost of a turn, accounting for prompt cache hits when reported.
@@ -298,9 +364,10 @@ mod tests {
         let savings = estimate_cache_savings_usd("anthropic", "claude-sonnet-5-5", 500_000);
         assert!((savings - 1.35).abs() < 1e-6);
 
-        // DeepSeek standard: $0.27/M input, $1.10/M output.
+        // DeepSeek V4.1 Flash: $0.15/M uncached input, $0.003/M cached, $0.60/M output.
         let ds = estimate_cost_usd("deepseek", "deepseek-flash", 1_000_000, 1_000_000, 0).unwrap();
-        assert!((ds - 1.37).abs() < 1e-6);
+        assert!((ds - 0.75).abs() < 1e-6);
+        assert!((cache_discount_ratio("deepseek", "deepseek-flash") - 50.0).abs() < 1e-6);
 
         // Unknown custom model returns None.
         assert_eq!(
@@ -414,9 +481,9 @@ mod tests {
     #[test]
     fn deepseek_v4_1_flash_1214_and_1017_pricing_match_across_providers() {
         let expected = Some(ModelPrice {
-            input_per_million: 0.27,
-            cached_input_per_million: 0.07,
-            output_per_million: 1.10,
+            input_per_million: 0.15,
+            cached_input_per_million: 0.003,
+            output_per_million: 0.60,
         });
         for (svc, model) in [
             ("deepseek", "deepseek-flash"),
@@ -427,8 +494,35 @@ mod tests {
             ("together", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
             ("together", "deepseek-ai/DeepSeek-V4.1-Flash-1214-fast"),
             ("together", "deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+            ("meta", "gestu-free-flash"),
+            ("meta", "gestu-lite-flash"),
+            ("meta", "gestu-pro-flash"),
         ] {
             assert_eq!(price_for(svc, model), expected, "{svc}/{model}");
         }
+        assert_eq!(
+            price_for("azure", "deepseek-v4.1-flash-1214"),
+            Some(ModelPrice {
+                input_per_million: 0.30,
+                cached_input_per_million: 0.006,
+                output_per_million: 1.20,
+            })
+        );
+        assert_eq!(
+            price_for("deepseek", "deepseek-v4-pro"),
+            Some(ModelPrice {
+                input_per_million: 0.66,
+                cached_input_per_million: 0.022,
+                output_per_million: 1.98,
+            })
+        );
+        assert_eq!(
+            price_for("minimax", "minimax-m4"),
+            Some(ModelPrice {
+                input_per_million: 0.80,
+                cached_input_per_million: 0.05,
+                output_per_million: 3.10,
+            })
+        );
     }
 }

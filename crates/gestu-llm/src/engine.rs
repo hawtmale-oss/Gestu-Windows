@@ -578,6 +578,8 @@ pub struct TurnStats {
     pub output_tokens: i64,
     pub cache_hit_tokens: i64,
     pub cache_miss_tokens: i64,
+    /// Single-request context window occupancy (`input + output`) of the final LLM iteration.
+    pub context_tokens_used: i64,
     pub tok_per_sec: f64,
     pub decode_elapsed_ms: i64,
     pub total_elapsed_ms: i64,
@@ -1038,6 +1040,7 @@ impl ChatTurnEngine {
         let mut total_output_tokens = 0i64;
         let mut total_cache_hit_tokens = 0i64;
         let mut total_cache_miss_tokens = 0i64;
+        let mut last_context_tokens_used = 0i64;
         let mut total_decode_ms = 0.0f64;
         let mut timings_predicted_tokens = 0.0f64;
         let mut timings_predicted_ms = 0.0f64;
@@ -1637,6 +1640,10 @@ impl ChatTurnEngine {
             total_output_tokens = total_output_tokens.saturating_add(iter_out);
             total_cache_hit_tokens = total_cache_hit_tokens.saturating_add(iter_cache_hit);
             total_cache_miss_tokens = total_cache_miss_tokens.saturating_add(iter_cache_miss);
+            let iter_context_tokens = iter_in.saturating_add(iter_out);
+            if iter_context_tokens > 0 {
+                last_context_tokens_used = iter_context_tokens;
+            }
             if iter_out > 0 || !resp.text.is_empty() || resp.reasoning.is_some() {
                 total_decode_ms += iter_decode_elapsed.as_secs_f64() * 1000.0;
             }
@@ -1795,6 +1802,9 @@ impl ChatTurnEngine {
                 model_id: active.credentials.model_id.clone(),
                 input_tokens: iter_in,
                 output_tokens: iter_out,
+                cache_hit_tokens: iter_cache_hit,
+                cache_miss_tokens: iter_cache_miss,
+                context_tokens_used: iter_in.saturating_add(iter_out),
                 duration_ms: iter_start.elapsed().as_millis() as i64,
                 timestamp_epoch_ms: Utc::now().timestamp_millis(),
                 ..Default::default()
@@ -1883,6 +1893,7 @@ impl ChatTurnEngine {
                     total_output_tokens,
                     total_cache_hit_tokens,
                     total_cache_miss_tokens,
+                    last_context_tokens_used,
                     timings_predicted_tokens,
                     timings_predicted_ms,
                     last_reported_tok_per_sec,
@@ -1942,6 +1953,7 @@ impl ChatTurnEngine {
                     total_output_tokens,
                     total_cache_hit_tokens,
                     total_cache_miss_tokens,
+                    last_context_tokens_used,
                     timings_predicted_tokens,
                     timings_predicted_ms,
                     last_reported_tok_per_sec,
@@ -2061,6 +2073,7 @@ impl ChatTurnEngine {
                     total_output_tokens,
                     total_cache_hit_tokens,
                     total_cache_miss_tokens,
+                    last_context_tokens_used,
                     timings_predicted_tokens,
                     timings_predicted_ms,
                     last_reported_tok_per_sec,
@@ -2104,6 +2117,7 @@ impl ChatTurnEngine {
                     total_output_tokens,
                     total_cache_hit_tokens,
                     total_cache_miss_tokens,
+                    last_context_tokens_used,
                     timings_predicted_tokens,
                     timings_predicted_ms,
                     last_reported_tok_per_sec,
@@ -2754,6 +2768,7 @@ impl ChatTurnEngine {
                     total_output_tokens,
                     total_cache_hit_tokens,
                     total_cache_miss_tokens,
+                    last_context_tokens_used,
                     timings_predicted_tokens,
                     timings_predicted_ms,
                     last_reported_tok_per_sec,
@@ -2945,6 +2960,7 @@ impl ChatTurnEngine {
             total_output_tokens,
             total_cache_hit_tokens,
             total_cache_miss_tokens,
+            last_context_tokens_used,
             timings_predicted_tokens,
             timings_predicted_ms,
             last_reported_tok_per_sec,
@@ -3418,6 +3434,7 @@ fn emit_turn_telemetry(
     output_tokens: i64,
     cache_hit_tokens: i64,
     cache_miss_tokens: i64,
+    context_tokens_used: i64,
     timings_predicted_tokens: f64,
     timings_predicted_ms: f64,
     reported_tok_per_sec: Option<f64>,
@@ -3460,6 +3477,7 @@ fn emit_turn_telemetry(
         output_tokens,
         cache_hit_tokens,
         cache_miss_tokens,
+        context_tokens_used,
         tok_per_sec,
         decode_elapsed_ms,
         total_elapsed_ms: elapsed_ms,

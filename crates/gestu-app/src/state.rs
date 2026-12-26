@@ -315,6 +315,7 @@ pub fn response_stat_from_turn(
         timestamp_epoch_ms,
         cache_hit_tokens: stats.cache_hit_tokens,
         cache_miss_tokens: stats.cache_miss_tokens,
+        context_tokens_used: stats.context_tokens_used,
         tokens_per_second: (stats.tok_per_sec > 0.0).then_some(stats.tok_per_sec),
     }
 }
@@ -10127,6 +10128,7 @@ mod tests {
             output_tokens: 350,
             cache_hit_tokens: 900,
             cache_miss_tokens: 300,
+            context_tokens_used: 1550,
             tok_per_sec: 42.5,
             decode_elapsed_ms: 8235,
             total_elapsed_ms: 9100,
@@ -10139,6 +10141,7 @@ mod tests {
         assert_eq!(stat.output_tokens, 350);
         assert_eq!(stat.cache_hit_tokens, 900);
         assert_eq!(stat.cache_miss_tokens, 300);
+        assert_eq!(stat.context_tokens_used, 1550);
         assert_eq!(stat.duration_ms, 9100);
         assert_eq!(stat.tokens_per_second, Some(42.5));
 

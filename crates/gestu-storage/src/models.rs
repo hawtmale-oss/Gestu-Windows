@@ -57,6 +57,8 @@ pub struct ResponseStat {
     pub cache_hit_tokens: i64,
     #[serde(default)]
     pub cache_miss_tokens: i64,
+    #[serde(default)]
+    pub context_tokens_used: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_per_second: Option<f64>,
 }

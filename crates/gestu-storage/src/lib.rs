@@ -850,6 +850,7 @@ mod tests {
         let legacy: ResponseStat = serde_json::from_str(legacy_json).expect("legacy stat parses");
         assert_eq!(legacy.cache_hit_tokens, 0);
         assert_eq!(legacy.cache_miss_tokens, 0);
+        assert_eq!(legacy.context_tokens_used, 0);
         assert_eq!(legacy.tokens_per_second, None);
 
         let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
@@ -865,6 +866,7 @@ mod tests {
                 timestamp_epoch_ms: 1_700_000_000_000 + i,
                 cache_hit_tokens: 40,
                 cache_miss_tokens: 60,
+                context_tokens_used: 150 + 2 * i,
                 tokens_per_second: Some(42.5),
             });
         }

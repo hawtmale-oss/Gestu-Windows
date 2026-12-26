@@ -1,0 +1,258 @@
+{
+  "schema_version": 1,
+  "description": "Canonical cross-platform parity contract shared by Gestu Cloudflare workers, Gestu-Windows-Rs (Rust), Gestu (Android + KMP desktopMain), and Gestu-iOS (iOS + macOS). Keep byte-identical across repositories.",
+  "pricing_per_million_usd": {
+    "deepseek_v4_1_flash": {
+      "input": 0.15,
+      "cached_input": 0.003,
+      "output": 0.6,
+      "sample_models": [
+        "deepseek-flash",
+        "deepseek/deepseek-v4.1-flash-1214",
+        "deepseek/deepseek-v4.1-flash-1017",
+        "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "gestu-free-flash",
+        "gestu-lite-flash",
+        "gestu-pro-flash"
+      ]
+    },
+    "deepseek_v4_1_flash_azure": {
+      "input": 0.3,
+      "cached_input": 0.006,
+      "output": 1.2
+    },
+    "deepseek_v4_pro": {
+      "input": 0.66,
+      "cached_input": 0.022,
+      "output": 1.98,
+      "sample_models": [
+        "deepseek-v4-pro",
+        "deepseek-v4.1-pro",
+        "deepseek-v4p1-pro"
+      ]
+    },
+    "deepseek_reasoner": {
+      "input": 0.55,
+      "cached_input": 0.14,
+      "output": 2.19
+    },
+    "deepseek_legacy": {
+      "input": 0.27,
+      "cached_input": 0.07,
+      "output": 1.1
+    },
+    "minimax_m4": {
+      "input": 0.8,
+      "cached_input": 0.05,
+      "output": 3.1
+    },
+    "minimax_m2_7": {
+      "input": 0.3,
+      "cached_input": 0.06,
+      "output": 1.2
+    },
+    "minimax_m2_5": {
+      "input": 0.15,
+      "cached_input": 0.03,
+      "output": 1.2
+    },
+    "openai_frontier": {
+      "input": 2.5,
+      "cached_input": 1.25,
+      "output": 10.0,
+      "sample_models": [
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-5",
+        "gpt-6-astra",
+        "gestu-ultra"
+      ]
+    },
+    "muse_ember_1_1": {
+      "input": 0.07,
+      "cached_input": 0.002,
+      "output": 0.35
+    },
+    "muse_ember_1_0": {
+      "input": 0.1,
+      "cached_input": 0.004,
+      "output": 0.5
+    },
+    "muse_spark": {
+      "input": 1.25,
+      "cached_input": 0.15,
+      "output": 4.25
+    },
+    "muse_wonder": {
+      "input": 4.0,
+      "cached_input": 0.2,
+      "output": 20.0
+    },
+    "muse_glimmer_1_5": {
+      "input": 0.3,
+      "cached_input": 0.04,
+      "output": 1.2
+    },
+    "muse_glimmer_30b": {
+      "input": 0.13,
+      "cached_input": 0.02,
+      "output": 0.9
+    },
+    "claude_opus": {
+      "input": 15.0,
+      "cached_input": 1.5,
+      "output": 75.0
+    },
+    "claude_sonnet": {
+      "input": 3.0,
+      "cached_input": 0.3,
+      "output": 15.0
+    },
+    "claude_haiku": {
+      "input": 0.8,
+      "cached_input": 0.08,
+      "output": 4.0
+    },
+    "gemini_flash": {
+      "input": 0.15,
+      "cached_input": 0.0375,
+      "output": 0.6
+    },
+    "gemini_pro": {
+      "input": 1.25,
+      "cached_input": 0.3125,
+      "output": 5.0
+    },
+    "glm": {
+      "input": 0.5,
+      "cached_input": 0.1,
+      "output": 1.5
+    }
+  },
+  "providers": {
+    "deepseek": {
+      "default_model": "deepseek-flash",
+      "reasoning_summaries": false,
+      "reasoning_off_effort": true,
+      "accepts_reasoning_effort": true
+    },
+    "fireworksai": {
+      "default_model": "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+    },
+    "together": {
+      "required_responses_models": [
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214-fast",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+      ]
+    },
+    "meta": {
+      "required_default_models": [
+        "muse-ember-1.1",
+        "muse-ember-1.0",
+        "muse-spark-1.3",
+        "muse-spark-1.2",
+        "muse-spark-1.1",
+        "muse-wonder-1.0",
+        "muse-spark-open",
+        "muse-glimmer-1.5"
+      ]
+    },
+    "openrouter": {
+      "accepts_reasoning_effort": false,
+      "reasoning_wire_format": "nested_object"
+    },
+    "anthropic": {
+      "version": "2023-06-01",
+      "default_max_tokens": 16384,
+      "interleaved_thinking_beta": "interleaved-thinking-2025-05-14",
+      "context_1m_beta": "context-1m-2025-08-07"
+    },
+    "gemini": {
+      "include_thoughts_when_budget_positive": true
+    }
+  },
+  "quotas_and_limits": {
+    "free_monthly_output_tokens_client_fallback": 1500000,
+    "free_monthly_output_tokens_worker_legacy": 200000,
+    "free_monthly_input_tokens": 15000000,
+    "free_thinking_input_cap_tokens": 1500000,
+    "free_thinking_output_cap_tokens": 500000,
+    "free_max_input_tokens": 500000,
+    "free_max_completion_tokens": 96000,
+    "free_max_request_tokens": 596000,
+    "free_tool_calls_per_turn": 6,
+    "lite_monthly_output_tokens": 750000,
+    "lite_monthly_input_tokens": 50000000,
+    "lite_max_input_tokens": 500000,
+    "lite_max_completion_tokens": 96000,
+    "lite_max_request_tokens": 596000,
+    "lite_tool_calls_per_turn": 20,
+    "pro_monthly_output_tokens": 1500000,
+    "pro_monthly_input_tokens": 100000000,
+    "paid_max_input_tokens": 1000000,
+    "paid_max_completion_tokens": 384000,
+    "paid_max_request_tokens": 1000000,
+    "pro_tool_calls_per_turn": 60,
+    "standard_max_tool_iterations": 60,
+    "full_access_max_tool_iterations": 150
+  },
+  "market_survey": {
+    "endpoint_path": "/survey/submit",
+    "required_string_fields": [
+      "devices",
+      "currentTools",
+      "topUseCase",
+      "biggestHesitation",
+      "discoveryAndWish"
+    ],
+    "max_answer_chars": 600,
+    "allowed_channels": [
+      "web",
+      "android_play",
+      "android_foss",
+      "ios_appstore",
+      "macos_direct",
+      "windows_direct"
+    ]
+  },
+  "text_only_image_models": [
+    "glm-4.6",
+    "glm-4.6-air",
+    "glm-4.5",
+    "glm-4.5-air",
+    "glm-4.5-air:free",
+    "glm-4.5-x",
+    "glm-4-plus",
+    "glm-4-plus-0111",
+    "glm-4-air",
+    "glm-4-airx",
+    "glm-4-long",
+    "glm-4-flash",
+    "glm-4-32b",
+    "glm-z1-airx",
+    "glm-z1-air",
+    "glm-z1-flash",
+    "glm-5",
+    "glm5",
+    "glm-5.1",
+    "glm-5.2",
+    "glm5.2",
+    "glm-5.2-max",
+    "glm-5.3",
+    "glm5.3",
+    "glm-5.3-max",
+    "glm-5.3-flash",
+    "glm-5-turbo",
+    "glm-4.7",
+    "glm4.7",
+    "zai-glm-4.7",
+    "glm-4.7-flash",
+    "chatglm3-6b"
+  ],
+  "deepseek_vision_prefixes": [
+    "deepseek-flash",
+    "deepseek-v4"
+  ]
+}

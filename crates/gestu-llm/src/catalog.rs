@@ -595,6 +595,14 @@ static META_DEFAULTS: &[ModelDefinition] = &[
         id: "muse-wonder-1.0",
         subtitle: "Muse Wonder 1.0",
     },
+    ModelDefinition {
+        id: "muse-spark-open",
+        subtitle: "Muse Spark Open",
+    },
+    ModelDefinition {
+        id: "muse-glimmer-1.5",
+        subtitle: "Muse Glimmer 1.5",
+    },
 ];
 
 /// Returns all 32 supported providers in exact `Service.all` catalog order.
@@ -1046,8 +1054,55 @@ pub fn service_by_id(id: &str) -> ServiceDef {
         })
 }
 
+/// Exact bare model IDs (lowercased, `provider/` prefix stripped) known to reject image parts
+/// even when hosted on multimodal-capable endpoints such as Z.AI / OpenRouter.
+pub const TEXT_ONLY_IMAGE_MODELS: &[&str] = &[
+    "glm-4.6",
+    "glm-4.6-air",
+    "glm-4.5",
+    "glm-4.5-air",
+    "glm-4.5-air:free",
+    "glm-4.5-x",
+    "glm-4-plus",
+    "glm-4-plus-0111",
+    "glm-4-air",
+    "glm-4-airx",
+    "glm-4-long",
+    "glm-4-flash",
+    "glm-4-32b",
+    "glm-z1-airx",
+    "glm-z1-air",
+    "glm-z1-flash",
+    "glm-5",
+    "glm5",
+    "glm-5.1",
+    "glm-5.2",
+    "glm5.2",
+    "glm-5.2-max",
+    "glm-5.3",
+    "glm5.3",
+    "glm-5.3-max",
+    "glm-5.3-flash",
+    "glm-5-turbo",
+    "glm-4.7",
+    "glm4.7",
+    "zai-glm-4.7",
+    "glm-4.7-flash",
+    "chatglm3-6b",
+];
+
 pub fn model_supports_images(model_id: &str) -> bool {
-    let lower = model_id.to_ascii_lowercase();
+    let lower = model_id.trim().to_ascii_lowercase();
+    let bare = lower.rsplit('/').next().unwrap_or(&lower);
+    if TEXT_ONLY_IMAGE_MODELS.contains(&bare) {
+        return false;
+    }
+    if bare.starts_with("deepseek-flash") || bare.starts_with("deepseek-v4") {
+        return true;
+    }
+    if lower.contains("vl") || lower.contains("vision") {
+        return !lower.contains("text-only");
+    }
     !(lower.contains("deepseek-chat")
         || lower.contains("deepseek-reasoner")
         || lower.contains("deepseek-v2")

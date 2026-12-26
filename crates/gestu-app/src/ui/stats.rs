@@ -1222,6 +1222,7 @@ mod tests {
             timestamp_epoch_ms: ts_ms,
             cache_hit_tokens: cache_hit,
             cache_miss_tokens: cache_miss,
+            context_tokens_used: in_tok.saturating_add(out_tok),
             tokens_per_second: tps,
         }
     }
