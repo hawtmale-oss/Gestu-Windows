@@ -761,6 +761,12 @@ pub struct TurnOptions<'a> {
     pub wire_tap_agent: Option<String>,
     /// Optional workspace/user lifecycle hooks (`SessionStart`, `UserPromptSubmit`, `PreCompact`, `Stop`).
     pub hooks: Option<&'a dyn TurnLifecycleHooks>,
+    /// User compaction aggressiveness preset (`Auto`, `CacheFirst`, `Balanced`, `Aggressive`).
+    pub compaction_mode: gestu_storage::settings::CompactionMode,
+    /// When true, applies the bounded 20-msg / 32K-char heartbeat chat window and skips auto-compaction.
+    pub is_heartbeat_chat: bool,
+    /// Optional formatted `## Story so far` block injected ephemerally on the last user message.
+    pub story_context: Option<String>,
 }
 
 /// Decision returned by a [`TurnLifecycleHooks`] callback.
@@ -910,7 +916,19 @@ impl ChatTurnEngine {
     ) -> Result<Vec<ChatMessage>, LlmError> {
         let turn_start = Instant::now();
         let mut working_history = params.history;
-        let mut request_history = working_history.clone();
+        let heartbeat_floor_id = if options.is_heartbeat_chat {
+            crate::compaction::heartbeat_chat_window_floor_id(&working_history)
+        } else {
+            None
+        };
+        let mut request_history = if options.is_heartbeat_chat {
+            crate::compaction::apply_heartbeat_chat_window(
+                &working_history,
+                heartbeat_floor_id.as_deref(),
+            )
+        } else {
+            working_history.clone()
+        };
 
         let effective_total_privacy = options.total_privacy.unwrap_or(self.total_privacy);
         let effective_dry_run = options.dry_run.unwrap_or(self.dry_run);
@@ -1262,20 +1280,40 @@ impl ChatTurnEngine {
                     local_ctx,
                 )
             });
-            let threshold = PromptBudgetArbitrator::compaction_threshold_for(
+            let policy = PromptBudgetArbitrator::resolve_compaction_policy(
                 &target_cand.service,
                 &target_cand.credentials,
-            );
-            let mut compaction = PromptBudgetArbitrator::compact_history_if_needed(
-                &request_history,
-                focused_prompt
-                    .as_deref()
-                    .or(params.system_prompt.as_deref()),
-                &schemas,
                 ctx_window,
-                threshold,
                 target_is_local,
+                options.compaction_mode,
             );
+            let mut compaction = if options.is_heartbeat_chat {
+                crate::compaction::CompactionResult {
+                    messages: request_history.clone(),
+                    system_prompt: focused_prompt
+                        .as_deref()
+                        .or(params.system_prompt.as_deref())
+                        .map(ToString::to_string),
+                    estimated_tokens_before: 0,
+                    estimated_tokens_after: 0,
+                    pruned_tool_results: 0,
+                    dropped_messages: 0,
+                    compacted: false,
+                    checkpoint: None,
+                    llm_summary_input: None,
+                }
+            } else {
+                PromptBudgetArbitrator::compact_history_with_policy(
+                    &request_history,
+                    focused_prompt
+                        .as_deref()
+                        .or(params.system_prompt.as_deref()),
+                    &schemas,
+                    ctx_window,
+                    policy,
+                    target_is_local,
+                )
+            };
             if compaction.compacted {
                 if let Some(hooks) = options.hooks {
                     let dec = hooks
@@ -1405,10 +1443,22 @@ impl ChatTurnEngine {
                 let prev_response_id = last_assistant_response_id(&request_history);
                 let allow_overflow_return =
                     overflow_recovery_attempts < MAX_OVERFLOW_RECOVERY_RETRIES;
+                let wire_history = if iteration == 0
+                    && options.story_context.is_some()
+                    && crate::compaction::story_context_allowed_for(
+                        &remote_candidates[active_candidate_idx].service,
+                    ) {
+                    crate::compaction::with_story_context(
+                        &request_history,
+                        options.story_context.as_deref(),
+                    )
+                } else {
+                    request_history.clone()
+                };
                 let stream = self.call_with_fallback_with_effort(
                     &remote_candidates,
                     &mut active_candidate_idx,
-                    &request_history,
+                    &wire_history,
                     effective_system_prompt.as_deref(),
                     &schemas,
                     prev_response_id.as_deref(),

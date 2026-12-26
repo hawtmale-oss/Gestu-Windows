@@ -79,11 +79,68 @@ pub fn smart_truncate(text: &str, max_chars: usize) -> String {
     format!("{head}\n…[truncated]…\n{tail}")
 }
 
-/// Truncates oversized historical assistant text parts to `max_chars` matching `capForRequest`.
+/// Request-only boilerplate stripping for successful JSON tool results (mirrors Android's
+/// `ToolResultProjection.kt`). Removes redundant `"executed": true` and zero-exit shell defaults
+/// (`"stderr": ""`, `"timed_out": false`, `"shell_died": false`) before wire serialization while
+/// leaving persisted history untouched.
+pub fn project_tool_result_for_model(raw: &str, tool_name: Option<&str>) -> String {
+    if !raw.contains("\"executed\":true") || !raw.contains("\"success\":true") {
+        return raw.to_string();
+    }
+    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_string();
+    };
+    if obj.get("executed") != Some(&Value::Bool(true))
+        || obj.get("success") != Some(&Value::Bool(true))
+        || obj.contains_key("error")
+        || obj.contains_key("truncated")
+    {
+        return raw.to_string();
+    }
+    obj.remove("executed");
+    if tool_name == Some("execute_shell_command") && obj.get("exit_code") == Some(&json!(0)) {
+        if obj.get("stderr") == Some(&Value::String(String::new())) {
+            obj.remove("stderr");
+        }
+        if obj.get("timed_out") == Some(&Value::Bool(false)) {
+            obj.remove("timed_out");
+        }
+        if obj.get("shell_died") == Some(&Value::Bool(false)) {
+            obj.remove("shell_died");
+        }
+    }
+    serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| raw.to_string())
+}
+
+/// Truncates oversized historical assistant text parts to `max_chars` matching `capForRequest`
+/// and applies request-only boilerplate projection to `ChatRole::Tool` payloads.
 pub fn cap_for_request(messages: &[ChatMessage], max_chars: usize) -> Vec<ChatMessage> {
     messages
         .iter()
         .map(|msg| {
+            if msg.role == ChatRole::Tool {
+                let parts = msg
+                    .parts
+                    .iter()
+                    .map(|p| match p {
+                        MessagePart::ToolResult {
+                            tool_call_id,
+                            tool_name,
+                            content,
+                            duration_ms,
+                        } => MessagePart::ToolResult {
+                            tool_call_id: tool_call_id.clone(),
+                            tool_name: tool_name.clone(),
+                            content: project_tool_result_for_model(content, tool_name.as_deref()),
+                            duration_ms: *duration_ms,
+                        },
+                        other => other.clone(),
+                    })
+                    .collect();
+                let mut cloned = msg.clone();
+                cloned.parts = parts;
+                return cloned;
+            }
             if msg.role != ChatRole::Assistant {
                 return msg.clone();
             }

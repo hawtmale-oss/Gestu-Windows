@@ -5193,6 +5193,12 @@ impl AppController {
                 true,
                 this.settings.total_privacy_mode(),
             );
+            let is_heartbeat_chat = this
+                .conversations_db
+                .get_conversation(&conv_id_done)
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.r#type == "heartbeat");
             let turn_opts = TurnOptions {
                 total_privacy: Some(this.settings.total_privacy_mode()),
                 dry_run: Some(this.settings.dry_run_mode()),
@@ -5200,6 +5206,8 @@ impl AppController {
                 // S1b: this turn drains ITS conversation's steering queue.
                 steering_queue: Some(turn_rt.steering_queue.as_ref()),
                 hooks: Some(&turn_hooks),
+                compaction_mode: this.settings.compaction_mode(),
+                is_heartbeat_chat,
                 wire_tap_agent: Some(if is_local_turn {
                     "main/local".to_string()
                 } else {

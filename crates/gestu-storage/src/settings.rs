@@ -44,11 +44,43 @@ pub const KEY_TOTAL_PRIVACY_MODE: &str = "total_privacy_mode";
 pub const KEY_UPDATE_CHECK_ENABLED: &str = "update_check_enabled";
 pub const KEY_LAST_UPDATE_CHECK_EPOCH_MS: &str = "last_update_check_epoch_ms";
 pub const KEY_DRY_RUN_MODE: &str = "dry_run_mode";
+pub const KEY_COMPACTION_MODE: &str = "compaction_mode";
 pub const KEY_FIRST_NIGHT_COMPLETED: &str = "first_night_completed";
 pub const KEY_FIRST_INSTALL_AT_MS: &str = "first_install_at_ms";
 pub const KEY_APP_OPENS: &str = "app_opens";
 pub const KEY_SURVEY_PROMPT_STATE: &str = "survey_prompt_state";
 pub const KEY_SURVEY_PROMO_CODE: &str = "survey_promo_code";
+
+/// User-configurable compaction aggressiveness preset (matches `CompactionMode.kt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionMode {
+    #[default]
+    Auto,
+    CacheFirst,
+    Balanced,
+    Aggressive,
+}
+
+impl CompactionMode {
+    pub fn wire_value(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::CacheFirst => "cache_first",
+            Self::Balanced => "balanced",
+            Self::Aggressive => "aggressive",
+        }
+    }
+
+    pub fn from_wire(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cache_first" => Self::CacheFirst,
+            "balanced" => Self::Balanced,
+            "aggressive" => Self::Aggressive,
+            _ => Self::Auto,
+        }
+    }
+}
 
 /// Lifecycle state for the one-time 7-day Free-tier feedback survey prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1255,6 +1287,17 @@ impl AppSettings {
     }
     pub fn set_dry_run_mode(&self, enabled: bool) {
         self.store.put_bool(KEY_DRY_RUN_MODE, enabled);
+    }
+
+    pub fn compaction_mode(&self) -> CompactionMode {
+        self.store
+            .get_string(KEY_COMPACTION_MODE)
+            .map(|v| CompactionMode::from_wire(&v))
+            .unwrap_or_default()
+    }
+    pub fn set_compaction_mode(&self, mode: CompactionMode) {
+        self.store
+            .put_string(KEY_COMPACTION_MODE, mode.wire_value());
     }
 
     pub fn first_night_completed(&self) -> bool {

@@ -370,8 +370,22 @@ fn split_anthropic_system_blocks(sys: &str) -> Value {
 
 /// Marks the tail user/tool-result turn with an ephemeral cache breakpoint so multi-turn
 /// Anthropic caches the prior conversation prefix alongside the system prompt and tool schemas.
+/// Skips message breakpoints when a request carries an ephemeral `STORY_CONTEXT_HEADING` block
+/// so earlier story turns remain byte-identical for prompt caching.
 fn apply_anthropic_history_cache_breakpoint(messages: &mut [AnthropicMessage]) {
     if messages.len() < 2 {
+        return;
+    }
+    let contains_story_context = messages.iter().any(|m| match &m.content {
+        Value::String(s) => s.contains(crate::compaction::STORY_CONTEXT_HEADING),
+        Value::Array(blocks) => blocks.iter().any(|b| {
+            b.get("text")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains(crate::compaction::STORY_CONTEXT_HEADING))
+        }),
+        _ => false,
+    });
+    if contains_story_context {
         return;
     }
     let Some(last) = messages.last_mut() else {

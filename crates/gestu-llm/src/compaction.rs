@@ -87,6 +87,151 @@ pub const LONG_TURN_DESKTOP_IMAGE_CHECKPOINT: usize = 16;
 pub const LONG_TURN_DESKTOP_KEEP_IMAGES: usize = 4;
 pub const LONG_TURN_DESKTOP_KEEP_PAYLOADS: usize = 4;
 
+/// Resolved economics- and context-rot-aware compaction policy for one turn
+/// (mirrors `CompactionPolicy.kt`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompactionPolicy {
+    pub trigger_tokens: usize,
+    pub target_tokens: usize,
+    pub min_shrink_ratio: f64,
+    pub tier_label: &'static str,
+}
+
+/// Rolling prior-history bounds for interactive messages typed into a heartbeat log chat
+/// (mirrors `HeartbeatChatWindow.kt`).
+pub const HEARTBEAT_CHAT_PRIOR_MESSAGES: usize = 20;
+pub const HEARTBEAT_CHAT_PRIOR_CHARS: usize = 32_000;
+
+/// Heading and cap for cache-safe per-turn Story Notes injection (mirrors `StoryContext.kt`).
+pub const STORY_CONTEXT_HEADING: &str = "## Story so far";
+pub const MAX_STORY_CONTEXT_CHARS: usize = 2_500;
+
+fn opens_inside_tool_exchange(msg: &ChatMessage) -> bool {
+    msg.role == ChatRole::Tool
+        || msg
+            .parts
+            .iter()
+            .any(|p| matches!(p, MessagePart::ToolCall { .. }))
+}
+
+fn estimated_heartbeat_request_chars(msg: &ChatMessage) -> usize {
+    let parts_chars: usize = msg
+        .parts
+        .iter()
+        .map(|p| match p {
+            MessagePart::Text(t) | MessagePart::Reasoning(t) => t.len(),
+            MessagePart::ToolCall {
+                name, arguments, ..
+            } => name.len() + arguments.len(),
+            MessagePart::ToolResult { content, .. } => content.len(),
+        })
+        .sum();
+    let att_chars: usize = msg.attachments.iter().map(|a| a.data.len()).sum();
+    parts_chars + att_chars
+}
+
+/// Computes the starting index for a heartbeat chat request window: keeps the trailing user turn
+/// whole, at most `max_prior_messages` / `max_prior_chars` before it, and advances past any
+/// orphaned tool call/result rows so strict providers never 400.
+pub fn heartbeat_chat_window_start(
+    history: &[ChatMessage],
+    max_prior_messages: usize,
+    max_prior_chars: usize,
+) -> usize {
+    let turn_start = history
+        .iter()
+        .rposition(|m| m.role != ChatRole::User)
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let mut start = turn_start.saturating_sub(max_prior_messages);
+    let mut chars: usize = history[start..turn_start]
+        .iter()
+        .map(estimated_heartbeat_request_chars)
+        .sum();
+
+    while start < turn_start && opens_inside_tool_exchange(&history[start]) {
+        chars = chars.saturating_sub(estimated_heartbeat_request_chars(&history[start]));
+        start += 1;
+    }
+    while start < turn_start && chars > max_prior_chars {
+        chars = chars.saturating_sub(estimated_heartbeat_request_chars(&history[start]));
+        start += 1;
+        while start < turn_start && opens_inside_tool_exchange(&history[start]) {
+            chars = chars.saturating_sub(estimated_heartbeat_request_chars(&history[start]));
+            start += 1;
+        }
+    }
+    start
+}
+
+/// Returns the ID of the first retained message in a heartbeat chat window, or `None` when the
+/// entire history fits.
+pub fn heartbeat_chat_window_floor_id(history: &[ChatMessage]) -> Option<String> {
+    let start = heartbeat_chat_window_start(
+        history,
+        HEARTBEAT_CHAT_PRIOR_MESSAGES,
+        HEARTBEAT_CHAT_PRIOR_CHARS,
+    );
+    (start > 0).then(|| history[start].id.clone())
+}
+
+/// Slices `history` starting from `floor_id` (if present and > 0).
+pub fn apply_heartbeat_chat_window(
+    history: &[ChatMessage],
+    floor_id: Option<&str>,
+) -> Vec<ChatMessage> {
+    let Some(id) = floor_id else {
+        return history.to_vec();
+    };
+    match history.iter().position(|m| m.id == id) {
+        Some(idx) if idx > 0 => history[idx..].to_vec(),
+        _ => history.to_vec(),
+    }
+}
+
+/// Routes that chain via `previous_response_id` persist input server-side and must not receive
+/// per-turn ephemeral `## Story so far` blocks.
+pub fn story_context_allowed_for(service: &ServiceDef) -> bool {
+    !service.previous_response_id
+}
+
+/// Appends an ephemeral `## Story so far` block to the newest non-pending user message when it
+/// carries no binary attachments, keeping all earlier messages byte-identical for KV caching.
+pub fn with_story_context(messages: &[ChatMessage], block: Option<&str>) -> Vec<ChatMessage> {
+    let Some(block) = block.map(str::trim).filter(|s| !s.is_empty()) else {
+        return messages.to_vec();
+    };
+    let Some(last_idx) = messages.iter().rposition(|m| !m.pending) else {
+        return messages.to_vec();
+    };
+    let last = &messages[last_idx];
+    if last.role != ChatRole::User || last.status_note {
+        return messages.to_vec();
+    }
+    if last
+        .attachments
+        .iter()
+        .any(|a| !crate::messages::is_text_mime_type(&a.mime_type))
+    {
+        return messages.to_vec();
+    }
+    let mut out = messages.to_vec();
+    let msg = &mut out[last_idx];
+    if let Some(pos) = msg
+        .parts
+        .iter()
+        .rposition(|p| matches!(p, MessagePart::Text(_)))
+    {
+        if let MessagePart::Text(ref mut text) = msg.parts[pos] {
+            text.push_str("\n\n");
+            text.push_str(block);
+        }
+    } else {
+        msg.parts.push(MessagePart::Text(block.to_string()));
+    }
+    out
+}
+
 /// Summary of work performed by [`prune_stale_desktop_history`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DesktopPruneStats {
@@ -1053,6 +1198,162 @@ impl PromptBudgetArbitrator {
         }
     }
 
+    /// Resolves the economics- and context-rot-aware compaction policy for one turn, matching
+    /// Android's `resolveCompactionPolicy` (`CompactionPolicy.kt`).
+    pub fn resolve_compaction_policy(
+        service: &ServiceDef,
+        credentials: &ServiceCredentials,
+        context_window: usize,
+        is_local: bool,
+        mode: gestu_storage::settings::CompactionMode,
+    ) -> CompactionPolicy {
+        use gestu_storage::settings::CompactionMode;
+
+        let safe_window = context_window.max(1_024);
+        let effective_local_budget = Self::effective_input_budget(safe_window, true);
+        if is_local || safe_window <= 64_000 {
+            let trigger = ((effective_local_budget as f64) * LOCAL_COMPACTION_THRESHOLD)
+                .floor()
+                .max(512.0) as usize;
+            let target = ((trigger as f64) * CONTEXT_RETENTION_RATIO)
+                .floor()
+                .max(256.0) as usize;
+            return CompactionPolicy {
+                trigger_tokens: trigger,
+                target_tokens: target,
+                min_shrink_ratio: 0.20,
+                tier_label: "local",
+            };
+        }
+
+        let is_managed = credentials.is_managed_route || credentials.is_free_managed_route;
+        let managed_free = credentials.is_free_managed_route
+            || credentials
+                .model_id
+                .trim()
+                .eq_ignore_ascii_case("gestu-free-flash");
+        let base_hard_max = ((safe_window as f64) * REMOTE_COMPACTION_THRESHOLD).floor() as usize;
+        let hard_max_trigger = if managed_free {
+            base_hard_max.min(128_000)
+        } else {
+            base_hard_max
+        };
+
+        if mode != CompactionMode::Auto {
+            let raw_trigger = match mode {
+                CompactionMode::CacheFirst => {
+                    800_000usize.min(((safe_window as f64) * 0.80).floor() as usize)
+                }
+                CompactionMode::Balanced => {
+                    400_000usize.min(((safe_window as f64) * 0.60).floor() as usize)
+                }
+                CompactionMode::Aggressive => {
+                    100_000usize.min(((safe_window as f64) * 0.55).floor() as usize)
+                }
+                CompactionMode::Auto => hard_max_trigger,
+            };
+            let trigger = raw_trigger.min(hard_max_trigger).max(8_192);
+            let target = ((trigger as f64) * CONTEXT_RETENTION_RATIO)
+                .floor()
+                .max(4_096.0) as usize;
+            let tier_label = match mode {
+                CompactionMode::CacheFirst => "override_cache_first",
+                CompactionMode::Balanced => "override_balanced",
+                CompactionMode::Aggressive => "override_aggressive",
+                CompactionMode::Auto => "auto",
+            };
+            return CompactionPolicy {
+                trigger_tokens: trigger,
+                target_tokens: target,
+                min_shrink_ratio: 0.25,
+                tier_label,
+            };
+        }
+
+        if managed_free {
+            let trigger = hard_max_trigger.min(((safe_window as f64) * 0.65).floor() as usize);
+            return CompactionPolicy {
+                trigger_tokens: trigger,
+                target_tokens: ((trigger as f64) * CONTEXT_RETENTION_RATIO).floor() as usize,
+                min_shrink_ratio: 0.25,
+                tier_label: "managed_free",
+            };
+        }
+
+        let m = credentials.model_id.trim().to_ascii_lowercase();
+        let discount_ratio = crate::pricing::cache_discount_ratio(service.id, &credentials.model_id);
+        let is_high_cache_cheap_big_window = safe_window >= 500_000
+            && (is_managed
+                || discount_ratio >= 10.0
+                || m.contains("deepseek-flash")
+                || m.contains("deepseek-v4")
+                || m.contains("muse-ember")
+                || m.contains("muse-wonder")
+                || m.contains("minimax-m4")
+                || (m.contains("gemini") && m.contains("flash")));
+        if is_high_cache_cheap_big_window {
+            let trigger = 650_000usize
+                .min(((safe_window as f64) * 0.65).floor() as usize)
+                .min(hard_max_trigger);
+            return CompactionPolicy {
+                trigger_tokens: trigger,
+                target_tokens: ((trigger as f64) * CONTEXT_RETENTION_RATIO).floor() as usize,
+                min_shrink_ratio: 0.25,
+                tier_label: if is_managed {
+                    "managed_pro"
+                } else {
+                    "byok_cheap_cache_1m"
+                },
+            };
+        }
+
+        if safe_window >= 500_000 {
+            let trigger = 500_000usize
+                .min(((safe_window as f64) * 0.55).floor() as usize)
+                .min(hard_max_trigger);
+            return CompactionPolicy {
+                trigger_tokens: trigger,
+                target_tokens: ((trigger as f64) * CONTEXT_RETENTION_RATIO).floor() as usize,
+                min_shrink_ratio: 0.25,
+                tier_label: "byok_large_window",
+            };
+        }
+
+        let trigger = 150_000usize
+            .min(((safe_window as f64) * 0.75).floor() as usize)
+            .min(hard_max_trigger);
+        CompactionPolicy {
+            trigger_tokens: trigger,
+            target_tokens: ((trigger as f64) * CONTEXT_RETENTION_RATIO).floor() as usize,
+            min_shrink_ratio: 0.25,
+            tier_label: "byok_standard_cloud",
+        }
+    }
+
+    /// Runs progressive pruning & compaction governed by an explicit [`CompactionPolicy`].
+    pub fn compact_history_with_policy(
+        messages: &[ChatMessage],
+        system_prompt: Option<&str>,
+        tools: &[ToolSchema],
+        context_window: usize,
+        policy: CompactionPolicy,
+        is_local: bool,
+    ) -> CompactionResult {
+        let available_input = Self::effective_input_budget(context_window, is_local);
+        let trigger_tokens = policy.trigger_tokens.min(available_input).max(512);
+        let retention_target = policy.target_tokens.min(trigger_tokens).max(256);
+        Self::compact_history_with_budgets(
+            messages,
+            system_prompt,
+            tools,
+            context_window,
+            available_input,
+            trigger_tokens,
+            retention_target,
+            is_local,
+        )
+    }
+
     /// Computes the effective prompt input token budget after reserving output/thinking headroom.
     /// For local models at default `n_ctx = 32_768`, reserves `8_192` tokens (>= 6,000 headroom),
     /// yielding a `24_576`-token (~76K char) effective prompt budget.
@@ -1084,6 +1385,29 @@ impl PromptBudgetArbitrator {
         let available_input = Self::effective_input_budget(context_window, is_local);
         let trigger_tokens = ((available_input as f64) * threshold_ratio.clamp(0.5, 0.98)) as usize;
         let retention_target = ((available_input as f64) * CONTEXT_RETENTION_RATIO) as usize;
+        Self::compact_history_with_budgets(
+            messages,
+            system_prompt,
+            tools,
+            context_window,
+            available_input,
+            trigger_tokens,
+            retention_target,
+            is_local,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compact_history_with_budgets(
+        messages: &[ChatMessage],
+        system_prompt: Option<&str>,
+        tools: &[ToolSchema],
+        context_window: usize,
+        available_input: usize,
+        trigger_tokens: usize,
+        retention_target: usize,
+        is_local: bool,
+    ) -> CompactionResult {
         let local_prune_trigger = ((available_input as f64) * LOCAL_TOOL_PRUNE_THRESHOLD) as usize;
 
         // `build_chat_system_prompt` is the single source of truth for prompt shape (never strip
@@ -2969,5 +3293,183 @@ mod tests {
         assert_eq!(triggers[1].1.pruned_tool_payloads, 12);
         // After step 30: 4 kept from step 28 + steps 29, 30 = 6 images in context.
         assert_eq!(count_tool_images_in_history(&history), 6);
+    }
+
+    #[test]
+    fn resolve_compaction_policy_matches_android_cost_aware_tiers_and_presets() {
+        use gestu_storage::settings::CompactionMode;
+
+        let deepseek = service_by_id("deepseek");
+        let ds_creds = ServiceCredentials {
+            model_id: "deepseek-flash".into(),
+            ..Default::default()
+        };
+        let ds_policy = PromptBudgetArbitrator::resolve_compaction_policy(
+            &deepseek,
+            &ds_creds,
+            1_000_000,
+            false,
+            CompactionMode::Auto,
+        );
+        assert_eq!(ds_policy.tier_label, "byok_cheap_cache_1m");
+        assert_eq!(ds_policy.trigger_tokens, 650_000);
+        assert_eq!(ds_policy.target_tokens, 260_000);
+
+        let gemini = service_by_id("gemini");
+        let gp_creds = ServiceCredentials {
+            model_id: "gemini-2.5-pro".into(),
+            ..Default::default()
+        };
+        let gp_policy = PromptBudgetArbitrator::resolve_compaction_policy(
+            &gemini,
+            &gp_creds,
+            1_000_000,
+            false,
+            CompactionMode::Auto,
+        );
+        assert_eq!(gp_policy.tier_label, "byok_large_window");
+        assert_eq!(gp_policy.trigger_tokens, 500_000);
+
+        let anthropic = service_by_id("anthropic");
+        let claude_creds = ServiceCredentials {
+            model_id: "claude-3-5-sonnet".into(),
+            ..Default::default()
+        };
+        let std_policy = PromptBudgetArbitrator::resolve_compaction_policy(
+            &anthropic,
+            &claude_creds,
+            200_000,
+            false,
+            CompactionMode::Auto,
+        );
+        assert_eq!(std_policy.tier_label, "byok_standard_cloud");
+        assert_eq!(std_policy.trigger_tokens, 150_000);
+
+        let free_creds = ServiceCredentials {
+            model_id: "gestu-free-flash".into(),
+            is_free_managed_route: true,
+            ..Default::default()
+        };
+        let free_policy = PromptBudgetArbitrator::resolve_compaction_policy(
+            &deepseek,
+            &free_creds,
+            596_000,
+            false,
+            CompactionMode::Auto,
+        );
+        assert_eq!(free_policy.tier_label, "managed_free");
+        assert_eq!(free_policy.trigger_tokens, 128_000);
+
+        let agg = PromptBudgetArbitrator::resolve_compaction_policy(
+            &deepseek,
+            &ds_creds,
+            1_000_000,
+            false,
+            CompactionMode::Aggressive,
+        );
+        assert_eq!(agg.tier_label, "override_aggressive");
+        assert_eq!(agg.trigger_tokens, 100_000);
+    }
+
+    fn mk_msg_with_id(id: &str, role: ChatRole, parts: Vec<MessagePart>) -> ChatMessage {
+        ChatMessage {
+            id: id.to_string(),
+            role,
+            parts,
+            attachments: Vec::new(),
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: false,
+            responses_id: None,
+            timestamp_epoch_ms: 0,
+            stat: None,
+            created_files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn heartbeat_chat_window_bounds_messages_chars_and_skips_orphaned_tools() {
+        let mut history = Vec::new();
+        for i in 0..25 {
+            history.push(mk_msg_with_id(
+                &format!("u-{i}"),
+                ChatRole::User,
+                vec![MessagePart::Text(format!("Prompt {i}"))],
+            ));
+            history.push(mk_msg_with_id(
+                &format!("a-{i}"),
+                ChatRole::Assistant,
+                vec![MessagePart::ToolCall {
+                    id: format!("c-{i}"),
+                    name: "check_email".into(),
+                    arguments: "{}".into(),
+                    thought_signature: None,
+                    responses_reasoning_items: None,
+                }],
+            ));
+            history.push(mk_msg_with_id(
+                &format!("t-{i}"),
+                ChatRole::Tool,
+                vec![MessagePart::ToolResult {
+                    tool_call_id: Some(format!("c-{i}")),
+                    tool_name: Some("check_email".into()),
+                    content: "X".repeat(2_000),
+                    duration_ms: None,
+                }],
+            ));
+            history.push(mk_msg_with_id(
+                &format!("r-{i}"),
+                ChatRole::Assistant,
+                vec![MessagePart::Text(format!("Report {i}"))],
+            ));
+        }
+        history.push(mk_msg_with_id(
+            "u-now",
+            ChatRole::User,
+            vec![MessagePart::Text("What was that email?".into())],
+        ));
+
+        let floor = heartbeat_chat_window_floor_id(&history).expect("must window large heartbeat log");
+        let windowed = apply_heartbeat_chat_window(&history, Some(&floor));
+        assert!(windowed.len() <= HEARTBEAT_CHAT_PRIOR_MESSAGES + 1);
+        assert_eq!(windowed.last().unwrap().id, "u-now");
+        assert!(
+            !opens_inside_tool_exchange(&windowed[0]),
+            "window must never start on an orphaned tool call/result"
+        );
+    }
+
+    #[test]
+    fn story_context_and_tool_result_projection_preserve_cache_and_strip_boilerplate() {
+        let mut msgs = vec![
+            mk_msg_with_id("u1", ChatRole::User, vec![MessagePart::Text("Turn 1".into())]),
+            mk_msg_with_id("a1", ChatRole::Assistant, vec![MessagePart::Text("Reply 1".into())]),
+            mk_msg_with_id("u2", ChatRole::User, vec![MessagePart::Text("Turn 2".into())]),
+        ];
+        let with_story = with_story_context(&msgs, Some("## Story so far\nCast: Alice"));
+        assert_eq!(with_story[0].text(), "Turn 1");
+        assert!(with_story[2].text().ends_with("## Story so far\nCast: Alice"));
+
+        // Binary attachment skips story context to preserve adapter part order
+        msgs[2].attachments.push(gestu_storage::models::Attachment {
+            data: "AAAA".into(),
+            mime_type: "image/png".into(),
+            file_name: Some("photo.png".into()),
+            uri: None,
+            size_bytes: 4,
+        });
+        let skipped = with_story_context(&msgs, Some("## Story so far\nCast: Alice"));
+        assert_eq!(skipped[2].text(), "Turn 2");
+
+        // Request-only ToolResultProjection strips executed:true & zero-exit shell defaults
+        let raw_shell = r#"{"executed":true,"success":true,"exit_code":0,"stdout":"ok","stderr":"","timed_out":false,"shell_died":false}"#;
+        let projected = crate::messages::project_tool_result_for_model(raw_shell, Some("execute_shell_command"));
+        let val: serde_json::Value = serde_json::from_str(&projected).unwrap();
+        assert!(val.get("executed").is_none());
+        assert!(val.get("stderr").is_none());
+        assert!(val.get("timed_out").is_none());
+        assert!(val.get("shell_died").is_none());
+        assert_eq!(val["stdout"], "ok");
     }
 }
