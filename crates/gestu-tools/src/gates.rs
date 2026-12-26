@@ -580,6 +580,61 @@ impl ActionConfirmationGate {
             .and_then(|r| r.ok())
             .unwrap_or(false)
     }
+
+    /// Unconditional hard confirmation floor: ALWAYS prompts the user interactively, even when
+    /// Full Access / Turbo mode is enabled and regardless of session allowlists. Used for
+    /// destructive file deletions and tainted outbound sends after untrusted content entered context.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn confirm_action_hard_floor(
+        &self,
+        action_type: DestructiveActionType,
+        title: impl Into<String>,
+        target_name: impl Into<String>,
+        details: Vec<(String, String)>,
+        destination: impl Into<String>,
+        conversation_id: Option<String>,
+    ) -> bool {
+        let id = fresh_request_id();
+        let title_str: String = title.into();
+        let target_str: String = target_name.into();
+        let req = DestructiveActionRequest {
+            id,
+            action_type,
+            title: title_str.clone(),
+            target_name: target_str.clone(),
+            details,
+            destination: destination.into(),
+            conversation_id,
+            allows_session_consent: false,
+        };
+        let summary = format!("Approval needed: {} — {}", req.title, req.target_name);
+        if let Ok(g) = self.on_permission_hook.lock()
+            && let Some(hook) = g.as_ref()
+        {
+            hook("PermissionRequest", &title_str, &target_str);
+        }
+        let (tx, rx) = oneshot::channel();
+        enqueue_pending(&self.pending, PendingSlot { request: req, tx });
+        bump_notify(&self.notify_tx);
+
+        if let Some(cb) = &self.wakeup {
+            cb(&summary);
+        }
+
+        let _guard = ClearOnDrop {
+            id,
+            pending: self.pending.clone(),
+            notify: self.notify_tx.clone(),
+            id_of: |r: &DestructiveActionRequest| r.id,
+        };
+
+        let _turn = self.turn_lock.lock().await;
+        tokio::time::timeout(self.timeout, rx)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(false)
+    }
 }
 
 /// Gate 2: One administrator approval per command.

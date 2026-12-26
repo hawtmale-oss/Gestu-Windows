@@ -192,6 +192,24 @@ impl EmailAccountConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailSyncState {
+    pub account_id: String,
+    #[serde(default)]
+    pub last_seen_uid: u32,
+    #[serde(default)]
+    pub last_sync_epoch_ms: i64,
+    #[serde(default)]
+    pub unread_count: u32,
+    #[serde(default)]
+    pub last_attempt_epoch_ms: i64,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+const EMAIL_SYNC_STATE_KEY_PREFIX: &str = "email_sync_state_";
+
 /// Encrypted email account store persisted inside `AppSettings` (`KEY_EMAIL_ACCOUNTS`).
 pub struct EmailAccountStore {
     settings: AppSettings,
@@ -276,6 +294,11 @@ impl EmailAccountStore {
         let _g = lock_recover(&self.lock);
         let needle = id_or_email.trim();
         let mut all = self.read_accounts();
+        let removed_ids: Vec<String> = all
+            .iter()
+            .filter(|a| a.id == needle || a.email.eq_ignore_ascii_case(needle))
+            .map(|a| a.id.clone())
+            .collect();
         let before = all.len();
         all.retain(|a| a.id != needle && !a.email.eq_ignore_ascii_case(needle));
         if all.len() != before {
@@ -285,9 +308,35 @@ impl EmailAccountStore {
                 first.is_default = true;
             }
             self.write_accounts(&all);
+            for id in removed_ids {
+                self.settings
+                    .put_string(&format!("{EMAIL_SYNC_STATE_KEY_PREFIX}{id}"), "");
+            }
             true
         } else {
             false
+        }
+    }
+
+    pub fn get_sync_state(&self, account_id: &str) -> EmailSyncState {
+        let key = format!("{EMAIL_SYNC_STATE_KEY_PREFIX}{account_id}");
+        let raw = self.settings.get_string(&key).unwrap_or_default();
+        if raw.trim().is_empty() {
+            return EmailSyncState {
+                account_id: account_id.to_string(),
+                ..Default::default()
+            };
+        }
+        serde_json::from_str::<EmailSyncState>(&raw).unwrap_or_else(|_| EmailSyncState {
+            account_id: account_id.to_string(),
+            ..Default::default()
+        })
+    }
+
+    pub fn set_sync_state(&self, state: &EmailSyncState) {
+        let key = format!("{EMAIL_SYNC_STATE_KEY_PREFIX}{}", state.account_id);
+        if let Ok(json) = serde_json::to_string(state) {
+            self.settings.put_string(&key, &json);
         }
     }
 

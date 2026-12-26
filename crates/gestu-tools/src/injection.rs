@@ -283,6 +283,7 @@ pub fn is_untrusted_external_tool(tool_name: &str, args: &Value, workspace_dir: 
         lower.as_str(),
         "web_fetch"
             | "web_search"
+            | "check_email"
             | "list_emails"
             | "read_email"
             | "search_emails"

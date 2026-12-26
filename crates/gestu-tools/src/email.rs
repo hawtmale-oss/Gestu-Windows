@@ -6,7 +6,8 @@ use std::time::Duration;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use gestu_llm::stream::ToolSchema;
 use gestu_storage::{
-    EmailAccountConfig, EmailAccountStore, EmailProviderPreset, detect_email_provider,
+    EmailAccountConfig, EmailAccountStore, EmailProviderPreset, EmailSyncState,
+    detect_email_provider,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -350,6 +351,35 @@ impl ImapClient {
         let mb = imap_quote(mailbox)?;
         let _ = self.command(&format!("SELECT {mb}")).await?;
         Ok(())
+    }
+
+    async fn search_unseen_uids(&mut self, mailbox: &str) -> Result<Vec<u32>, String> {
+        self.select(mailbox).await?;
+        let lines = self.command("UID SEARCH UNSEEN").await?;
+        Ok(parse_imap_search_uids(&lines))
+    }
+
+    async fn fetch_header_summaries(
+        &mut self,
+        uids: &[u32],
+    ) -> Result<Vec<EmailMessageSummary>, String> {
+        let mut out = Vec::with_capacity(uids.len());
+        for &uid in uids {
+            let resp = self
+                .command(&format!(
+                    "UID FETCH {uid} (BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])"
+                ))
+                .await?;
+            let joined = resp.join("\n");
+            let (subject, from, _, date) = parse_email_headers(&joined);
+            out.push(EmailMessageSummary {
+                uid,
+                subject,
+                from,
+                date,
+            });
+        }
+        Ok(out)
     }
 
     async fn list_messages(
@@ -1464,11 +1494,310 @@ fn parse_recipient_list(val: Option<&Value>) -> Vec<String> {
     }
 }
 
+/// Selects the next undelivered page of unseen IMAP UIDs (matching Android `EmailTools.unseenPage`).
+///
+/// For `INBOX`, returns the oldest unseen UIDs strictly greater than `last_seen` up to `limit` so a
+/// small limit never advances the watermark past undelivered mail. Non-INBOX folders return the
+/// newest `limit` unseen UIDs without touching the INBOX delivery cursor.
+pub fn unseen_page(uids: &[u32], last_seen: u32, inbox: bool, limit: usize) -> Vec<u32> {
+    let cap = limit.clamp(1, MAX_LIST_EMAILS);
+    if inbox {
+        let mut filtered: Vec<u32> = uids.iter().copied().filter(|&u| u > last_seen).collect();
+        filtered.sort_unstable();
+        filtered.dedup();
+        filtered.truncate(cap);
+        filtered
+    } else {
+        let mut sorted = uids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let skip = sorted.len().saturating_sub(cap);
+        sorted.into_iter().skip(skip).collect()
+    }
+}
+
+pub struct CheckEmailTool;
+impl Tool for CheckEmailTool {
+    fn id(&self) -> &'static str {
+        "check_email"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description: "List newly arrived emails not yet surfaced by Gestu (parallel watermarked sweep across all accounts by default). For older or already-surfaced mail, use search_emails.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "account_id": { "type": "string", "description": "Account ID or email (default: all accounts)" },
+                    "account": { "type": "string", "description": "Alias for account_id" },
+                    "folder": { "type": "string", "description": "Default INBOX; other folders list unseen mail without updating inbox delivery" },
+                    "mailbox": { "type": "string", "description": "Alias for folder" },
+                    "limit": { "type": "integer", "description": "Messages per account (default 20, max 50)" }
+                }
+            }),
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            if ctx.settings.total_privacy_mode() {
+                return json!({ "success": false, "error": TOTAL_PRIVACY_EMAIL_ERR });
+            }
+            let folder = match selector(&args, "mailbox", "folder", "INBOX") {
+                Ok(v) => v.to_string(),
+                Err(e) => return json!({ "success": false, "error": e }),
+            };
+            let inbox = folder.eq_ignore_ascii_case("INBOX");
+            let limit = match args.get("limit") {
+                None => 20,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n > 0 => n.min(MAX_LIST_EMAILS as u64) as usize,
+                    _ => return json!({ "success": false, "error": "limit must be a positive integer." }),
+                },
+            };
+            let account_key = match selector(&args, "account", "account_id", "") {
+                Ok(v) => v.to_string(),
+                Err(e) => return json!({ "success": false, "error": e }),
+            };
+            let store = EmailAccountStore::new(ctx.settings.clone());
+            let all_accounts = store.list();
+            if all_accounts.is_empty() {
+                return json!({ "success": false, "error": "No email account configured. Use setup_email first." });
+            }
+            let targets: Vec<EmailAccountConfig> = if account_key.is_empty() {
+                all_accounts
+            } else {
+                match resolve_account(ctx, &args) {
+                    Ok(a) => vec![a],
+                    Err(e) => return json!({ "success": false, "error": e }),
+                }
+            };
+
+            let accounts_info: Vec<Value> = targets
+                .iter()
+                .map(|a| json!({ "account_id": a.id, "email": a.email }))
+                .collect();
+
+            struct AccountSweep {
+                idx: usize,
+                account_id: String,
+                account_email: String,
+                emails: Vec<Value>,
+                max_delivered_uid: Option<u32>,
+                total_unseen: Option<u32>,
+                error: Option<String>,
+            }
+
+            // Sweep all target mailboxes concurrently so multi-account checks complete in ~1 RTT.
+            let mut join_set = tokio::task::JoinSet::new();
+            for (idx, account) in targets.into_iter().enumerate() {
+                let prev_last_seen = store.get_sync_state(&account.id).last_seen_uid;
+                let folder_clone = folder.clone();
+                join_set.spawn(async move {
+                    let mut emails = Vec::new();
+                    let mut max_delivered_uid = None;
+                    let mut total_unseen = None;
+                    let mut error = None;
+                    match ImapClient::connect(&account).await {
+                        Ok(mut client) => {
+                            let res = async {
+                                let unseen_uids = client.search_unseen_uids(&folder_clone).await?;
+                                total_unseen = Some(unseen_uids.len() as u32);
+                                let page = unseen_page(&unseen_uids, prev_last_seen, inbox, limit);
+                                if page.is_empty() {
+                                    return Ok::<Vec<EmailMessageSummary>, String>(Vec::new());
+                                }
+                                client.fetch_header_summaries(&page).await
+                            }
+                            .await;
+                            client.logout().await;
+                            match res {
+                                Ok(messages) => {
+                                    for msg in messages {
+                                        if inbox {
+                                            max_delivered_uid = Some(
+                                                max_delivered_uid.map_or(msg.uid, |cur: u32| cur.max(msg.uid)),
+                                            );
+                                        }
+                                        emails.push(json!({
+                                            "uid": msg.uid,
+                                            "account_id": account.id,
+                                            "account_email": account.email,
+                                            "from": msg.from,
+                                            "subject": msg.subject,
+                                            "date": msg.date,
+                                        }));
+                                    }
+                                }
+                                Err(e) => error = Some(format!("{}: {e}", account.email)),
+                            }
+                        }
+                        Err(e) => error = Some(format!("{}: {e}", account.email)),
+                    }
+                    AccountSweep {
+                        idx,
+                        account_id: account.id,
+                        account_email: account.email,
+                        emails,
+                        max_delivered_uid,
+                        total_unseen,
+                        error,
+                    }
+                });
+            }
+
+            let mut sweeps = Vec::with_capacity(accounts_info.len());
+            while let Some(res) = join_set.join_next().await {
+                if let Ok(sweep) = res {
+                    sweeps.push(sweep);
+                }
+            }
+            sweeps.sort_by_key(|s| s.idx);
+
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let mut all_emails = Vec::new();
+            let mut errors = Vec::new();
+            for sweep in sweeps {
+                if inbox {
+                    let mut st = store.get_sync_state(&sweep.account_id);
+                    st.last_attempt_epoch_ms = now_ms;
+                    if let Some(err) = &sweep.error {
+                        st.last_error = Some(err.clone());
+                    } else {
+                        st.last_sync_epoch_ms = now_ms;
+                        st.last_error = None;
+                        if let Some(unseen) = sweep.total_unseen {
+                            st.unread_count = unseen;
+                        }
+                        if let Some(max_uid) = sweep.max_delivered_uid
+                            && max_uid > st.last_seen_uid
+                        {
+                            st.last_seen_uid = max_uid;
+                        }
+                    }
+                    store.set_sync_state(&st);
+                }
+                let _ = &sweep.account_email;
+                all_emails.extend(sweep.emails);
+                if let Some(err) = sweep.error {
+                    errors.push(err);
+                }
+            }
+
+            if !accounts_info.is_empty() && errors.len() == accounts_info.len() {
+                return json!({
+                    "success": false,
+                    "error": format!("Failed to check email: {}", errors.join("; ")),
+                    "unread_count": 0,
+                    "emails": [],
+                    "accounts": accounts_info,
+                    "errors": errors,
+                });
+            }
+
+            let mut payload = json!({
+                "success": true,
+                "folder": folder,
+                "count": all_emails.len(),
+                "unread_count": all_emails.len(),
+                "emails": all_emails,
+                "accounts": accounts_info,
+                "errors": errors,
+            });
+            if inbox && all_emails.is_empty() {
+                payload["hint"] = json!(
+                    "No new emails since the last delivery. To find a message Gestu has already surfaced (or any older email), call search_emails with the account_id from `accounts` and a `from` / `subject` / `since` filter."
+                );
+            }
+            payload
+        })
+    }
+}
+
+pub struct GetEmailStatusTool;
+impl Tool for GetEmailStatusTool {
+    fn id(&self) -> &'static str {
+        "get_email_status"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description: "Report each connected account's cached unread total, last sync time, and last error without connecting to IMAP or advancing delivery watermarks.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "account_id": { "type": "string", "description": "Optional account ID or email address; omit to report every connected account" },
+                    "account": { "type": "string", "description": "Alias for account_id" }
+                }
+            }),
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            if ctx.settings.total_privacy_mode() {
+                return json!({ "success": false, "error": TOTAL_PRIVACY_EMAIL_ERR });
+            }
+            let account_key = match selector(&args, "account", "account_id", "") {
+                Ok(v) => v.to_string(),
+                Err(e) => return json!({ "success": false, "error": e }),
+            };
+            let store = EmailAccountStore::new(ctx.settings.clone());
+            let selected: Vec<EmailAccountConfig> = if account_key.is_empty() {
+                store.list()
+            } else {
+                match resolve_account(ctx, &args) {
+                    Ok(a) => vec![a],
+                    Err(e) => return json!({ "success": false, "error": e }),
+                }
+            };
+            if selected.is_empty() {
+                return json!({ "success": false, "error": "No email account configured. Use setup_email first." });
+            }
+            let rows: Vec<Value> = selected
+                .iter()
+                .map(|acc| {
+                    let state: EmailSyncState = store.get_sync_state(&acc.id);
+                    json!({
+                        "account_id": acc.id,
+                        "account_email": acc.email,
+                        "email": acc.email,
+                        "unread_count": state.unread_count,
+                        "last_seen_uid": state.last_seen_uid,
+                        "last_sync_epoch_ms": state.last_sync_epoch_ms,
+                        "last_error": state.last_error.as_deref().unwrap_or("none"),
+                    })
+                })
+                .collect();
+            json!({
+                "success": true,
+                "count": rows.len(),
+                "account_count": rows.len(),
+                "accounts": rows,
+            })
+        })
+    }
+}
+
 pub fn email_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(SetupEmailTool),
         Arc::new(ListEmailAccountsTool),
         Arc::new(ListEmailFoldersTool),
+        Arc::new(CheckEmailTool),
+        Arc::new(GetEmailStatusTool),
         Arc::new(ListEmailsTool),
         Arc::new(ReadEmailTool),
         Arc::new(SearchEmailsTool),
@@ -1478,4 +1807,20 @@ pub fn email_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(MarkEmailReadTool),
         Arc::new(DeleteEmailTool),
     ]
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    #[test]
+    fn unseen_page_advances_inbox_oldest_first_and_keeps_other_folders_newest_first() {
+        let uids = vec![10, 5, 20, 15, 25, 30];
+        // INBOX: strictly > last_seen (10), sorted ascending, capped at 2 -> [15, 20] (never skips 15/20 to jump to 30)
+        assert_eq!(unseen_page(&uids, 10, true, 2), vec![15, 20]);
+        // Next page after advancing watermark to 20 -> [25, 30]
+        assert_eq!(unseen_page(&uids, 20, true, 2), vec![25, 30]);
+        // Non-INBOX folder ignores INBOX watermark and takes newest 2 -> [25, 30]
+        assert_eq!(unseen_page(&uids, 25, false, 2), vec![25, 30]);
+    }
 }

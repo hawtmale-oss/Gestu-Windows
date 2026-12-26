@@ -21,7 +21,7 @@ pub use daily_focus::{
 pub use db::{ConversationStore, DbError, MemoryFtsHit, MemoryFtsRow, sanitize_fts5_query};
 pub use email::{
     EmailAccountConfig, EmailAccountStore, EmailAccountSummary, EmailProviderPreset,
-    detect_email_provider,
+    EmailSyncState, detect_email_provider,
 };
 pub use import_export::{ImportSection, export_to_json, import_from_json};
 pub use ledgers::{HeartbeatStore, RunLedgerStore, TrustLedgerStore};

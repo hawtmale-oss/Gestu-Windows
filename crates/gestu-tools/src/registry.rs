@@ -128,6 +128,8 @@ impl ToolPolicy {
                 | "setup_email"
                 | "list_email_accounts"
                 | "list_email_folders"
+                | "check_email"
+                | "get_email_status"
                 | "list_emails"
                 | "read_email"
                 | "search_emails"
@@ -142,7 +144,7 @@ impl ToolPolicy {
         }
         // A narrower read cannot revive a disabled data source, even in a child scope.
         let source = match canonical {
-            "list_email_folders" => Some("list_emails"),
+            "list_email_folders" | "check_email" | "get_email_status" => Some("list_emails"),
             "reply_email" => Some("send_email"),
             "move_email" => Some("delete_email"),
             "mark_email_read" => Some("read_email"),
@@ -935,19 +937,26 @@ impl ToolRegistry {
                 &self.context.workspace_dir,
                 false,
             ) {
-                let is_delete = resolved_name == "fs_delete";
-                let approved = if !is_delete
+                let hard_floor_action = match resolved_name {
+                    "fs_delete" => Some(crate::gates::DestructiveActionType::HostFileDelete),
+                    "send_email" | "reply_email" => {
+                        Some(crate::gates::DestructiveActionType::EmailSend)
+                    }
+                    "delete_email" => Some(crate::gates::DestructiveActionType::EmailDelete),
+                    _ => None,
+                };
+                let approved = if hard_floor_action.is_none()
                     && crate::gates::is_effective_full_access(&self.context.settings)
                 {
                     true
                 } else if !self.context.unattended
                     && let Some(gates) = &self.context.gates
                 {
-                    if is_delete {
+                    if let Some(action_type) = hard_floor_action {
                         gates
                             .action
-                            .confirm_action_mandatory(
-                                crate::gates::DestructiveActionType::HostFileDelete,
+                            .confirm_action_hard_floor(
+                                action_type,
                                 format!("Safety review: {resolved_name}"),
                                 resolved_name.to_string(),
                                 vec![("Warning".into(), reason.clone()), ("Arguments".into(), args.to_string())],
