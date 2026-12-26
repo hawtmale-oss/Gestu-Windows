@@ -224,13 +224,13 @@ fn canonicalize_tool_id(tool_id: &str) -> String {
     resolve_tool_alias(tool_id.trim().to_ascii_lowercase().as_str()).to_string()
 }
 
-/// Built-in `LocalState` tools (memory/notes writes). The `ToolExecutor`
-/// seam exposes only `is_write_tool` (World vs not), so without this list
-/// `LocalState` tools would read as `ReadOnly` through [`ScopedExecutor`]
-/// and Safe-unattended would silently allow memory writes (F4 attack 2).
-/// A future built-in `LocalState` tool must be added here to keep the
-/// Safe-unattended denial; unknown tools still derive `ReadOnly` (see
-/// [`ScopedExecutor::effect_for`]).
+/// Built-in `LocalState` tools (memory/notes/todo writes). The `ToolExecutor`
+/// seam exposes only `is_write_tool` (which is true for both `World` and
+/// `LocalState` on `ToolRegistry`), so [`ScopedExecutor::effect_for`] checks
+/// this list first to keep `LocalState` distinct from `World` (preserving
+/// Safe-attended allow while keeping Safe-unattended denial, F4 attack 2).
+/// A future built-in `LocalState` tool must be added here to preserve that
+/// distinction; unknown non-write tools still derive `ReadOnly`.
 fn is_local_state_tool(canonical: &str) -> bool {
     matches!(
         canonical,
@@ -497,16 +497,15 @@ pub fn scoped_policy<E: ToolExecutor>(inner: E, scope: DispatchScope) -> ScopedE
 /// `policy_denied` failure (same JSON shape as the registry's own policy
 /// denial) without touching the inner executor.
 ///
-/// Effect derivation: `ToolExecutor` exposes only `is_write_tool(name)`, so
-/// the wrapper passes `World` for write tools and `ReadOnly` otherwise.
-/// For `ToolRegistry` that is exact (`is_write_tool` ⇔ `effect == World`,
-/// registry.rs). Known built-in `LocalState` tools (memory/notes, see
-/// `is_local_state_tool`) are derived by canonical id so the Safe-unattended
-/// `LocalState` denial in [`enforce_tool`] holds at this seam too; a future
-/// built-in `LocalState` tool must be added to that list. Write derivation
-/// also tries the canonical (trimmed/lowercased/alias-resolved) id, so a
-/// casing variant of a World tool still derives `World` even when the
-/// inner executor's own matching is case-sensitive.
+/// Effect derivation: `ToolExecutor` exposes only `is_write_tool(name)`,
+/// which is true for both `World` and `LocalState` on `ToolRegistry`.
+/// Known built-in `LocalState` tools (memory/notes/todos, see
+/// `is_local_state_tool`) are matched first by canonical id so `LocalState`
+/// stays distinct from `World` across Safe/Standard presets; remaining
+/// write tools derive `World` and everything else derives `ReadOnly`. Write
+/// derivation also tries the canonical (trimmed/lowercased/alias-resolved)
+/// id, so a casing variant of a World tool still derives `World` even when
+/// the inner executor's own matching is case-sensitive.
 pub struct ScopedExecutor<E> {
     inner: E,
     scope: DispatchScope,
@@ -539,10 +538,10 @@ impl<E> ScopedExecutor<E> {
         E: ToolExecutor,
     {
         let canonical = canonicalize_tool_id(tool_name);
-        if self.inner.is_write_tool(tool_name) || self.inner.is_write_tool(&canonical) {
-            ToolEffect::World
-        } else if is_local_state_tool(&canonical) {
+        if is_local_state_tool(&canonical) {
             ToolEffect::LocalState
+        } else if self.inner.is_write_tool(tool_name) || self.inner.is_write_tool(&canonical) {
+            ToolEffect::World
         } else {
             ToolEffect::ReadOnly
         }

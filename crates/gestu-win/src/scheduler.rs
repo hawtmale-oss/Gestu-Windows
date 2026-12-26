@@ -172,6 +172,13 @@ fn is_unattended_safe_world_tool(canonical_name: &str) -> bool {
             | "team_task_list"
             | "team_task_claim"
             | "team_task_update"
+            | "memory_store"
+            | "memory_learn"
+            | "memory_reinforce"
+            | "memory_forget"
+            | "memory_log"
+            | "update_notes"
+            | "todo_write"
     )
 }
 

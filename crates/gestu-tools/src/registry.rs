@@ -1803,7 +1803,7 @@ impl ToolExecutor for ToolRegistry {
     fn is_write_tool(&self, name: &str) -> bool {
         let resolved = resolve_tool_alias(name);
         if let Some(t) = self.builtin.iter().find(|t| t.id() == resolved) {
-            return t.effect() == ToolEffect::World;
+            return t.effect() != ToolEffect::ReadOnly;
         }
         let mcp = read_recover(&self.mcp_tools);
         mcp.iter()
@@ -4026,6 +4026,68 @@ mod tests {
         assert!(full_bytes < 55_000, "full schemas regressed to {full_bytes} B");
         assert!(local_bytes < 35_000, "local_core schemas regressed to {local_bytes} B");
         assert!(harness_bytes < 20_000, "desktop_harness schemas regressed to {harness_bytes} B");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn is_write_tool_gates_both_world_and_local_state_but_not_read_only() {
+        let tmp = tempfile_dir("is_write_tool_tightened");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_tool_context(settings, tmp.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+
+        // World tools must be classified as write tools.
+        for world_tool in [
+            "fs_write",
+            "fs_edit",
+            "fs_delete",
+            "execute_shell_command",
+            "desktop_clipboard_write",
+            "desktop_launch_app",
+            "subagent_spawn",
+        ] {
+            assert!(
+                reg.is_write_tool(world_tool),
+                "World tool '{world_tool}' must be classified as write"
+            );
+        }
+
+        // LocalState tools must also be classified as write tools so Dry-Run Mode intercepts them.
+        for local_state_tool in [
+            "todo_write",
+            "memory_store",
+            "memory_learn",
+            "memory_reinforce",
+            "memory_forget",
+            "memory_log",
+            "update_notes",
+            "team_send_message",
+            "team_task_create",
+            "team_task_claim",
+            "team_task_update",
+        ] {
+            assert!(
+                reg.is_write_tool(local_state_tool),
+                "LocalState tool '{local_state_tool}' must be classified as write"
+            );
+        }
+
+        // ReadOnly tools must pass through unblocked.
+        for read_only_tool in [
+            "fs_list",
+            "fs_read",
+            "fs_stat",
+            "desktop_list_windows",
+            "desktop_clipboard_read",
+            "memory_recall",
+            "get_current_time",
+        ] {
+            assert!(
+                !reg.is_write_tool(read_only_tool),
+                "ReadOnly tool '{read_only_tool}' must NOT be classified as write"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
